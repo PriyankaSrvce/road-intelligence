@@ -1,0 +1,86 @@
+{
+  "weights": "yolov8s_rdd_india_baseline.pt",
+  "eval_type": "zero-shot",
+  "domain": "bengaluru",
+  "n_images": 69,
+  "n_boxes": 90,
+  "boxes_per_class": {
+    "longitudinal_crack": 0,
+    "transverse_crack": 0,
+    "alligator_crack": 41,
+    "pothole": 49
+  },
+  "not_evaluable_classes": [
+    "longitudinal_crack",
+    "transverse_crack"
+  ],
+  "val_settings": {
+    "imgsz": 640,
+    "conf": 0.001,
+    "iou": 0.6,
+    "device": "cpu"
+  },
+  "map50": 0.0156,
+  "map50_95": 0.0035,
+  "per_class": {
+    "alligator_crack": {
+      "class_id": 2,
+      "gt_boxes": 41,
+      "precision": 0.0537,
+      "recall": 0.0244,
+      "f1": 0.0335,
+      "ap50": 0.0043,
+      "ap50_95": 0.0015
+    },
+    "pothole": {
+      "class_id": 3,
+      "gt_boxes": 49,
+      "precision": 0.0358,
+      "recall": 0.0816,
+      "f1": 0.0498,
+      "ap50": 0.0269,
+      "ap50_95": 0.0055
+    }
+  },
+  "inference_fps": 17.4,
+  "inference_ms": 57.5,
+  "qualitative_examples": [
+    {
+      "image": "sample_road_frame_005959",
+      "gt": 2,
+      "tp": 0,
+      "fn": 2,
+      "fp": 4,
+      "type": "failure",
+      "cause": "TO REVIEW MANUALLY (blur / shadow / small crack / class confusion / domain shift)"
+    },
+    {
+      "image": "sample_road_frame_000118",
+      "gt": 2,
+      "tp": 1,
+      "fn": 1,
+      "fp": 3,
+      "type": "failure",
+      "cause": "TO REVIEW MANUALLY (blur / shadow / small crack / class confusion / domain shift)"
+    },
+    {
+      "image": "sample_road_frame_003481",
+      "gt": 1,
+      "tp": 0,
+      "fn": 1,
+      "fp": 3,
+      "type": "failure",
+      "cause": "TO REVIEW MANUALLY (blur / shadow / small crack / class confusion / domain shift)"
+    },
+    {
+      "image": "sample_road_frame_004779",
+      "gt": 2,
+      "tp": 0,
+      "fn": 2,
+      "fp": 2,
+      "type": "failure",
+      "cause": "TO REVIEW MANUALLY (blur / shadow / small crack / class confusion / domain shift)"
+    }
+  ],
+  "mlflow_run_id": "b94d17847aae4aa99ba79ed6697d8baf"
+}

@@ -18,6 +18,9 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+import os
+import sqlite3
+from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Config
@@ -30,7 +33,9 @@ st.set_page_config(
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-DB_PATH = ROOT / "data" / "roads_demo.db"
+DB_PATH = Path(
+    os.getenv("UROAD_DB_PATH", str(ROOT / "data" / "roads_demo.db"))
+)
 
 BAND_COLORS = {
     "good": "#2ecc71",

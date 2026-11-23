@@ -262,3 +262,17 @@ data/videos/
 .DS_Store
 
 data/extracted_frames/
+
+# SQLite runtime files
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# OS files
+.DS_Store
