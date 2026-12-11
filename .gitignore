@@ -222,7 +222,6 @@ __marimo__/
 # project
 .venv/
 data/raw/
-data/bengaluru/
 mlruns/
 runs/
 *.mp4
@@ -233,7 +232,9 @@ data/raw/
 data/processed/*
 !data/processed/*.dvc
 !data/processed/.gitignore
-data/bengaluru/
+data/bengaluru/*
+!data/bengaluru/*.dvc
+!data/bengaluru/.gitignore
 
 kaggle_upload/
 

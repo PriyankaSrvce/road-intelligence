@@ -1,0 +1,6 @@
+outs:
+- md5: dcb86989fe1c2c469321b4ff4c607aa7.dir
+  size: 1107735264
+  nfiles: 3182
+  hash: md5
+  path: yolo_split
