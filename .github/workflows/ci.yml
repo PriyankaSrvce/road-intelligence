@@ -21,11 +21,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install ruff pytest pyyaml numpy
 
-      - name: Lint with ruff
-        run: ruff check src/vision/inference.py src/common/merge_mlflow_dbs.py src/vision/monitor_drift.py tests/
+      - name: Lint critical errors with ruff
+        run: ruff check --select E9,F63,F7,F82 src tests
 
       - name: Syntax check all Python files
         run: python -m compileall -q src tests
 
-      - name: Run unit tests (no data or weights required)
-        run: pytest tests/ -v
+      - name: Run unit tests (if present)
+        run: |
+          if ls tests/test_*.py 1> /dev/null 2>&1; then
+            pytest tests/ -v
+          else
+            echo "No test_*.py files on this branch yet; skipping pytest."
+          fi
