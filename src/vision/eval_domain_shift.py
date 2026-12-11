@@ -29,9 +29,15 @@ PROJECT = str(Path("runs/vision").resolve())
 CLASSES = ["longitudinal_crack", "transverse_crack", "alligator_crack", "pothole"]
 
 
+def resolve_dataset_base(ds: dict, yaml_path: Path) -> Path:
+    if "path" in ds and Path(ds["path"]).exists():
+        return Path(ds["path"])
+    return yaml_path.parent
+
+
 def count_gt_boxes(yaml_path: Path, split: str):
     ds = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-    base = Path(ds["path"]) if "path" in ds else yaml_path.parent
+    base = resolve_dataset_base(ds, yaml_path)
     rel_img = ds[split]
     lbl_dir = base / rel_img.replace("images", "labels", 1)
     names = {int(k): v for k, v in ds["names"].items()}
@@ -54,11 +60,14 @@ def count_gt_boxes(yaml_path: Path, split: str):
 
 def ensure_ultralytics_yaml(yaml_path: Path) -> Path:
     ds = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-    if "train" in ds:
+    has_train = "train" in ds
+    has_valid_path = "path" not in ds or Path(ds["path"]).exists()
+    if has_train and has_valid_path:
         return yaml_path
     ds = dict(ds)
-    ds["train"] = ds.get("val", ds.get("test", "images/all"))
-    if "path" not in ds:
+    if not has_train:
+        ds["train"] = ds.get("val", ds.get("test", "images/all"))
+    if not has_valid_path or "path" not in ds:
         ds["path"] = str(yaml_path.parent.resolve()).replace("\\", "/")
     tmp_dir = Path("runs/.tmp_yamls")
     tmp_dir.mkdir(parents=True, exist_ok=True)
