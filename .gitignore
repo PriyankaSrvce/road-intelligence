@@ -241,3 +241,6 @@ kaggle_code/
 
 models/pretrained/
 *.db
+
+# Fine-tuned model checkpoints
+models/*.pt
