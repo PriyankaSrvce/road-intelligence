@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 os.environ.setdefault("YOLO_CONFIG_DIR", str(Path("runs/.ultralytics").resolve()))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 if "ultralytics" not in sys.modules:
     try:
