@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install lint and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff pytest pyyaml numpy
+
+      - name: Lint critical errors with ruff
+        run: ruff check --select E9,F63,F7,F82 src tests
+
+      - name: Syntax check all Python files
+        run: python -m compileall -q src tests
+
+      - name: Run unit tests (if present)
+        run: |
+          if ls tests/test_*.py 1> /dev/null 2>&1; then
+            pytest tests/ -v
+          else
+            echo "No test_*.py files on this branch yet; skipping pytest."
+          fi
