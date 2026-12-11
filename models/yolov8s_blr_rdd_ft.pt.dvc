@@ -1,0 +1,5 @@
+outs:
+- md5: e9bb4236d939b9f8c6ae62dec2e4e4d8
+  size: 22495722
+  hash: md5
+  path: yolov8s_blr_rdd_ft.pt
