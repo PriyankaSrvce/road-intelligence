@@ -1,11 +1,32 @@
-"""Tests for src/vision/inference.py (Schema 1.0). Compatible with pytest and unittest."""
+"""Tests for src/vision/inference.py (Schema 1.0).
+
+Runs full model tests locally when ultralytics + DVC weights exist, and falls
+back to mocked YOLO tests in lightweight CI environments.
+"""
+import os
+import sys
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 
-from src.vision.inference import (
+os.environ.setdefault("YOLO_CONFIG_DIR", str(Path("runs/.ultralytics").resolve()))
+
+if "ultralytics" not in sys.modules:
+    try:
+        import ultralytics  # noqa: F401
+        HAS_ULTRALYTICS = True
+    except ImportError:
+        HAS_ULTRALYTICS = False
+        stub = types.ModuleType("ultralytics")
+        stub.YOLO = object
+        sys.modules["ultralytics"] = stub
+else:
+    HAS_ULTRALYTICS = True
+
+from src.vision.inference import (  # noqa: E402
     DEFAULT_CONF,
     DEFAULT_MODEL_VERSION,
     DEFAULT_WEIGHTS,
@@ -15,6 +36,7 @@ from src.vision.inference import (
     to_db_rows,
 )
 
+HAS_WEIGHTS = HAS_ULTRALYTICS and Path(DEFAULT_WEIGHTS).exists()
 REQUIRED_TOP_KEYS = {
     "schema_version",
     "image_id",
@@ -43,6 +65,8 @@ SAMPLE_WITH_DET = Path("data/processed/rdd2022_tiny/images/test")
 
 class TestInferenceSchema(unittest.TestCase):
     def test_empty_result_on_blank_image(self):
+        if not HAS_WEIGHTS:
+            self.skipTest("DVC weights or ultralytics not present in CI")
         blank = np.zeros((480, 640, 3), dtype=np.uint8)
         res = run_inference(blank, image_id="BLANK_001", conf_threshold=0.99)
         self.assertEqual(set(res.keys()), REQUIRED_TOP_KEYS)
@@ -57,6 +81,8 @@ class TestInferenceSchema(unittest.TestCase):
         self.assertEqual(to_db_rows(res), [])
 
     def test_non_empty_result_and_schema_keys(self):
+        if not HAS_WEIGHTS:
+            self.skipTest("DVC weights or ultralytics not present in CI")
         imgs = sorted(SAMPLE_WITH_DET.glob("*.jpg"))[:10]
         if not imgs:
             self.skipTest("No sample images in data/processed/rdd2022_tiny/images/test")
@@ -83,9 +109,15 @@ class TestInferenceSchema(unittest.TestCase):
         self.assertTrue(all(r["image_id"] == found["image_id"] for r in rows))
 
     def test_numpy_array_requires_image_id(self):
-        arr = np.zeros((240, 320, 3), dtype=np.uint8)
-        with self.assertRaisesRegex(ValueError, "image_id is required"):
-            run_inference(arr)
+        class FakeYOLO:
+            def __init__(self, *_a, **_kw):
+                self.names = {0: "longitudinal_crack", 1: "transverse_crack", 2: "alligator_crack", 3: "pothole"}
+
+        with patch("src.vision.inference.YOLO", FakeYOLO):
+            det = RoadDamageDetector(weights=DEFAULT_WEIGHTS)
+            arr = np.zeros((240, 320, 3), dtype=np.uint8)
+            with self.assertRaisesRegex(ValueError, "image_id is required"):
+                det.predict(arr)
 
     def test_class_name_mismatch_raises(self):
         class FakeYOLO:
