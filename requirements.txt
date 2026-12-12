@@ -1,38 +1,36 @@
-# UrbanRoadAI — Python dependencies
-# Install: pip install -r requirements.txt
+# UrbanRoadAI — consolidated dependencies
 
-# Computer vision
-ultralytics>=8.3
-opencv-python
+# Computer vision and model inference
+ultralytics==8.4.190
+opencv-python==5.0.0.93
 
 # Data science
-pandas
-numpy
-pyyaml
-scikit-learn
-matplotlib
+pandas==2.3.3
+numpy==2.2.6
+PyYAML==6.0.3
+scikit-learn==1.7.2
+matplotlib==3.10.9
 
-# Geospatial (optional: only needed for advanced spatial queries)
+# Geospatial
 # geopandas
 # shapely
 
 # Database
-psycopg[binary,pool]     # PostgreSQL (production)
-# SQLite is in stdlib    # SQLite (demo/offline)
+psycopg[binary,pool]
 
-# API
-fastapi
-uvicorn[standard]
-python-multipart         # for file uploads
+# API and file uploads
+fastapi==0.162.0
+uvicorn==0.54.0
+python-multipart
+httpx
 
 # Dashboard
-streamlit
+streamlit==1.65.0
 plotly
 
-# Experiment tracking & MLOps
-mlflow>=2.14
-dvc[gdrive]>=3.50
+# Experiment tracking and MLOps
+mlflow==3.18.1
+dvc[gdrive]==3.67.1
 
 # Testing
 pytest
-httpx                    # for FastAPI TestClient

@@ -1,0 +1,6 @@
+class,best_conf,best_f1,f1_at_025
+longitudinal_crack,0.181,0.1661,0.0
+transverse_crack,0.042,0.0415,0.0
+alligator_crack,0.143,0.3631,0.1304
+pothole,0.115,0.3266,0.2277
+ALL_MEAN,0.143,0.2032,0.0895

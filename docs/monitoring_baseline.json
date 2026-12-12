@@ -1,0 +1,25 @@
+{
+  "n_images": 113,
+  "conf_threshold": 0.143,
+  "detection_rate_per_image": {
+    "longitudinal_crack": 0.0177,
+    "transverse_crack": 0.0177,
+    "alligator_crack": 0.0354,
+    "pothole": 1.0265,
+    "total": 1.0973
+  },
+  "confidence": {
+    "count": 124,
+    "mean": 0.2368,
+    "std": 0.1053,
+    "p25": 0.165,
+    "p50": 0.1949,
+    "p75": 0.2523
+  },
+  "image_stats": {
+    "brightness_mean": 145.46,
+    "brightness_std": 12.43,
+    "blur_laplacian_mean": 490.28,
+    "blur_laplacian_std": 373.12
+  }
+}

@@ -1,16 +1,20 @@
-"""UrbanRoadAI – Interactive Streamlit Dashboard.
+"""UrbanRoadAI – Optional Streamlit Evaluation & Inspection Dashboard.
 
-Visualises road condition data, defect distributions, risk predictions
-and maintenance priorities from the SQLite demo database.
-
-SIMULATED DATA NOTICE: All demo data is synthetic (data_source='simulated').
-A visible badge appears on every page that displays simulated data.
+Primary frontend is the React + Vite app (frontend/) backed by FastAPI
+(src/api/main.py). This Streamlit app is retained as an optional evaluation
+and SQLite inspection dashboard:
+  - SQLite-backed survey overview, map view, segment detail, defect analysis,
+    survey comparison, and maintenance priority (via UROAD_DB_PATH).
+  - Model evaluation metrics (fine-tuned YOLOv8s, domain shift, threshold
+    tuning, manual review) and optional Schema 1.0 synthetic preview.
 
 Run from repo root:
     streamlit run dashboard/app.py
 """
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -18,9 +22,6 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-import os
-import sqlite3
-from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Config
@@ -33,6 +34,7 @@ st.set_page_config(
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+DOCS = ROOT / "docs"
 DB_PATH = Path(
     os.getenv("UROAD_DB_PATH", str(ROOT / "data" / "roads_demo.db"))
 )
@@ -104,12 +106,26 @@ def show_simulated_badge():
     )
 
 
+def require_db():
+    """Stop rendering SQLite pages when no database file is present."""
+    if get_conn() is None:
+        st.error(
+            f"**Database not found** at `{DB_PATH}`.\n\n"
+            "Seed the demo database or point `UROAD_DB_PATH` to `data/roads_real.db`:\n"
+            "```bash\n"
+            "source .venv/bin/activate\n"
+            "python -m src.db.seed_demo\n```"
+        )
+        st.stop()
+
+
 # ---------------------------------------------------------------------------
 # Sidebar navigation
 # ---------------------------------------------------------------------------
 
 st.sidebar.title("🛣️ UrbanRoadAI")
-st.sidebar.markdown("AI-Powered Road Condition Monitoring")
+st.sidebar.markdown("Optional Evaluation & Inspection Dashboard")
+st.sidebar.caption("Primary UI: React + Vite (`frontend/`) + FastAPI (`src/api/main.py`)")
 st.sidebar.markdown("**SDG 11 — Sustainable Cities**")
 
 page = st.sidebar.radio(
@@ -121,10 +137,12 @@ page = st.sidebar.radio(
         "🔬 Defect Analysis",
         "📈 Survey Comparison",
         "🔧 Maintenance Priority",
+        "🧪 Model Evaluation",
     ],
 )
 
 st.sidebar.markdown("---")
+st.sidebar.caption(f"SQLite DB: `{DB_PATH.name}`")
 
 # Show simulated badge in sidebar if any simulated data exists
 if has_simulated_data():
@@ -135,25 +153,13 @@ st.sidebar.caption(
     "This is not a structural pavement assessment."
 )
 
-# ---------------------------------------------------------------------------
-# Guard: no database
-# ---------------------------------------------------------------------------
-
-if get_conn() is None:
-    st.error(
-        f"**Database not found** at `{DB_PATH}`.\n\n"
-        "Seed the demo database first:\n```bash\n"
-        "source .venv/bin/activate\n"
-        "python -m src.db.seed_demo\n```"
-    )
-    st.stop()
-
 
 # ===================================================================
 # PAGE: Overview
 # ===================================================================
 
 if page == "📊 Overview":
+    require_db()
     st.title("📊 System Overview")
 
     if has_simulated_data():
@@ -262,6 +268,7 @@ if page == "📊 Overview":
 # ===================================================================
 
 elif page == "🗺️ Map View":
+    require_db()
     st.title("🗺️ Geospatial Map View")
 
     if has_simulated_data():
@@ -306,28 +313,14 @@ elif page == "🗺️ Map View":
 
         if map_data:
             map_df = pd.DataFrame(map_data)
-
-            # Ensure GPS coordinates are numeric
             map_df["lat"] = pd.to_numeric(map_df["lat"], errors="coerce")
             map_df["lon"] = pd.to_numeric(map_df["lon"], errors="coerce")
-
-            # Remove records with invalid coordinates
             map_df = map_df.dropna(subset=["lat", "lon"])
 
             if not map_df.empty:
-
-                # Debug information
-                st.write("Map data preview:")
-                st.dataframe(
-                    map_df[["segment_id", "lat", "lon", "band"]].head(10)
-                )
-                st.write("Total map points:", len(map_df))
-
-                # Calculate centre using actual GPS coordinates
                 center_lat = map_df["lat"].mean()
                 center_lon = map_df["lon"].mean()
 
-                # Generate interactive road condition map
                 fig = px.scatter_map(
                     map_df,
                     lat="lat",
@@ -340,56 +333,31 @@ elif page == "🗺️ Map View":
                         "score": True,
                         "band": True,
                         "lat": False,
-                        "lon": False
+                        "lon": False,
                     },
-                    zoom=15,
-                    center={
-                        "lat": center_lat,
-                        "lon": center_lon
-                    },
+                    zoom=14,
+                    center={"lat": center_lat, "lon": center_lon},
                     map_style="open-street-map",
-                    title="Road Segments by Latest Condition Band"
+                    title="Road Segments by Latest Condition Band",
                 )
-
-                # Improve marker visibility
-                fig.update_traces(
-                    marker=dict(
-                        size=16,
-                        opacity=1
-                    )
-                )
-
-                fig.update_layout(
-                    height=560,
-                    margin=dict(l=0, r=0, t=40, b=0)
-                )
-
+                fig.update_traces(marker=dict(size=14, opacity=0.95))
+                fig.update_layout(height=560, margin=dict(l=0, r=0, t=40, b=0))
                 st.plotly_chart(fig, use_container_width=True)
 
-                # Segment Summary Table
                 st.subheader("Segment Summary Table")
-
                 disp = segments[
                     ["segment_id", "road_name", "road_type",
                      "length_m", "score", "band"]
                 ].copy()
-
                 disp.columns = [
                     "Segment ID", "Road Name", "Type",
-                    "Length (m)", "Latest Score", "Band"
+                    "Length (m)", "Latest Score", "Band",
                 ]
-
-                st.dataframe(
-                    disp,
-                    use_container_width=True,
-                    hide_index=True
-                )
-
+                st.dataframe(disp, use_container_width=True, hide_index=True)
             else:
                 st.warning("No valid GPS coordinates available.")
         else:
             st.info("No road segment map data available.")
-
 
 
 # ===================================================================
@@ -397,6 +365,7 @@ elif page == "🗺️ Map View":
 # ===================================================================
 
 elif page == "🔍 Segment Detail":
+    require_db()
     st.title("🔍 Segment Detail View")
 
     if has_simulated_data():
@@ -421,8 +390,8 @@ elif page == "🔍 Segment Detail":
         if not seg_info.empty:
             si = seg_info.iloc[0]
             c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Road Name", si["road_name"])
-            c2.metric("Road Type", si["road_type"])
+            c1.metric("Road Name", si["road_name"] or "Unnamed chunk")
+            c2.metric("Road Type", si["road_type"] or "—")
             c3.metric("Length", f"{si['length_m']:.0f} m")
             c4.metric("Data Source", si.get("data_source", "unknown"))
 
@@ -462,8 +431,6 @@ elif page == "🔍 Segment Detail":
                 )
                 st.plotly_chart(fig, use_container_width=True)
 
-                # Band color column
-                history["band_colour"] = history["band"].map(BAND_COLORS)
                 st.dataframe(
                     history[["survey_date", "score", "band",
                               "n_defects", "defect_density"]],
@@ -521,6 +488,7 @@ elif page == "🔍 Segment Detail":
 # ===================================================================
 
 elif page == "🔬 Defect Analysis":
+    require_db()
     st.title("🔬 Defect Analysis")
 
     if has_simulated_data():
@@ -566,19 +534,22 @@ elif page == "🔬 Defect Analysis":
 
         with c3:
             st.subheader("Severity Distribution")
-            sev_dist = all_dets.groupby("severity").size().reset_index(name="count")
-            sev_colors = {"low": "#2ecc71", "moderate": "#f1c40f", "high": "#e74c3c"}
-            fig = px.bar(
-                sev_dist,
-                x="severity",
-                y="count",
-                color="severity",
-                color_discrete_map=sev_colors,
-                title="Detections by Severity",
-                labels={"severity": "Severity", "count": "Count"},
-                category_orders={"severity": ["low", "moderate", "high"]},
-            )
-            st.plotly_chart(fig, use_container_width=True)
+            if "severity" in all_dets.columns and all_dets["severity"].notna().any():
+                sev_dist = all_dets.groupby("severity").size().reset_index(name="count")
+                sev_colors = {"low": "#2ecc71", "moderate": "#f1c40f", "high": "#e74c3c"}
+                fig = px.bar(
+                    sev_dist,
+                    x="severity",
+                    y="count",
+                    color="severity",
+                    color_discrete_map=sev_colors,
+                    title="Detections by Severity",
+                    labels={"severity": "Severity", "count": "Count"},
+                    category_orders={"severity": ["low", "moderate", "high"]},
+                )
+                st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.info("Severity labels not populated for these detections.")
 
         with c4:
             st.subheader("Bounding-Box Area Ratio")
@@ -608,6 +579,7 @@ elif page == "🔬 Defect Analysis":
 # ===================================================================
 
 elif page == "📈 Survey Comparison":
+    require_db()
     st.title("📈 Survey Comparison")
 
     if has_simulated_data():
@@ -702,6 +674,7 @@ elif page == "📈 Survey Comparison":
 # ===================================================================
 
 elif page == "🔧 Maintenance Priority":
+    require_db()
     st.title("🔧 Maintenance Prioritization")
 
     if has_simulated_data():
@@ -767,3 +740,69 @@ elif page == "🔧 Maintenance Priority":
         "subgrade strength, or material composition. Risk predictions are experimental "
         "(rule-based `rule_v1`) and must not be cited as validated forecasts."
     )
+
+
+# ===================================================================
+# PAGE: Model Evaluation (Integrated Fine-Tuned Pipeline & Schema Preview)
+# ===================================================================
+
+elif page == "🧪 Model Evaluation":
+    st.title("🧪 Model Evaluation & Pipeline Artifacts")
+    st.caption(
+        "Evaluation metrics from the YOLOv8s fine-tuned Bengaluru + RDD2022 pipeline "
+        "(`yolov8s_blr_rdd_ft.pt` / `blr-plus-rdd_seed42_img640_ft`)."
+    )
+
+    ft_csv = DOCS / "finetune_comparison.csv"
+    thr_csv = DOCS / "threshold_tuning.csv"
+    ds_csv = DOCS / "domain_shift_baseline.csv"
+    eval_json = DOCS / "eval_results.json"
+
+    if ft_csv.exists():
+        ft_df = pd.read_csv(ft_csv)
+        blr_all = ft_df[(ft_df["domain"] == "blr_heldout") & (ft_df["class"] == "ALL")]
+        rdd_all = ft_df[(ft_df["domain"] == "rdd_test") & (ft_df["class"] == "ALL")]
+
+        m1, m2, m3, m4 = st.columns(4)
+        if not blr_all.empty:
+            r = blr_all.iloc[0]
+            m1.metric("Bengaluru Held-out mAP@50 (FT)", f"{r['ft_mAP50']:.4f}", f"+{r['diff_mAP50']:.4f}")
+            m2.metric("Bengaluru Held-out F1 (FT)", f"{r['ft_f1']:.4f}", f"+{r['ft_f1'] - r['base_f1']:.4f}")
+        if not rdd_all.empty:
+            r = rdd_all.iloc[0]
+            m3.metric("RDD2022 Test mAP@50 (FT)", f"{r['ft_mAP50']:.4f}", f"{r['diff_mAP50']:+.4f}")
+        if thr_csv.exists():
+            thr_df = pd.read_csv(thr_csv)
+            mean_row = thr_df[thr_df["class"] == "ALL_MEAN"]
+            if not mean_row.empty:
+                m4.metric("Tuned Conf Threshold", f"{mean_row.iloc[0]['best_conf']:.3f}")
+
+        st.subheader("Fine-Tuned vs Baseline Comparison (`docs/finetune_comparison.csv`)")
+        st.dataframe(ft_df, use_container_width=True, hide_index=True)
+
+    if thr_csv.exists():
+        st.subheader("Threshold Tuning (`docs/threshold_tuning.csv`)")
+        st.dataframe(pd.read_csv(thr_csv), use_container_width=True, hide_index=True)
+
+    if ds_csv.exists():
+        st.subheader("Domain Shift Baseline (`docs/domain_shift_baseline.csv`)")
+        st.dataframe(pd.read_csv(ds_csv), use_container_width=True, hide_index=True)
+
+    if eval_json.exists():
+        with st.expander("Zero-shot Bengaluru Baseline JSON (`docs/eval_results.json`)"):
+            st.json(json.loads(eval_json.read_text()))
+
+    with st.expander("Optional: Synthetic Schema 1.0 Preview (`dashboard/dummy_data.py`)"):
+        try:
+            import sys
+            sys.path.insert(0, str(ROOT))
+            from dashboard.dummy_data import MODEL_VERSION, generate_dummy_data, render_schema_preview
+
+            df_seg, _, det_records = generate_dummy_data(seed=42)
+            st.info(f"Synthetic Schema 1.0 preview | Active model: `{MODEL_VERSION}`")
+            sid = st.selectbox("Preview Synthetic Segment", df_seg["road_segment_id"].tolist())
+            rec = det_records[sid]
+            st.image(render_schema_preview(rec), caption=f"{rec['image_id']} ({rec['num_detections']} detections)")
+            st.json(rec)
+        except Exception as exc:
+            st.warning(f"Could not render synthetic preview: {exc}")

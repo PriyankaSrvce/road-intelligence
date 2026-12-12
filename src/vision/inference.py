@@ -9,15 +9,19 @@ Command line:
 """
 import argparse
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+os.environ.setdefault("YOLO_CONFIG_DIR", str(ROOT / "runs" / ".ultralytics"))
 
 import yaml
 from ultralytics import YOLO
 
-ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_WEIGHTS = str(ROOT / "models" / "yolov8s_rdd_india_baseline.pt")
-DEFAULT_MODEL_VERSION = "yolov8s_rdd-india_seed42_img640"
+DEFAULT_WEIGHTS = str(ROOT / "models" / "yolov8s_blr_rdd_ft.pt")
+DEFAULT_MODEL_VERSION = "blr-plus-rdd_seed42_img640_ft"
+DEFAULT_CONF = 0.143
 SCHEMA_VERSION = "1.0"
 IMG_EXTS = {".jpg", ".jpeg", ".png"}
 
@@ -40,7 +44,7 @@ class RoadDamageDetector:
         if names != expected:
             raise ValueError(f"Weights class names {names} do not match configs/classes.yaml {expected}")
 
-    def predict(self, image, image_id=None, conf_threshold=0.25):
+    def predict(self, image, image_id=None, conf_threshold=DEFAULT_CONF):
         if isinstance(image, Path):
             image = str(image)
         if image_id is None:
@@ -87,7 +91,7 @@ def get_detector(weights=DEFAULT_WEIGHTS, model_version=DEFAULT_MODEL_VERSION, d
     return RoadDamageDetector(weights, model_version, device)
 
 
-def run_inference(image, image_id=None, conf_threshold=0.25, weights=DEFAULT_WEIGHTS,
+def run_inference(image, image_id=None, conf_threshold=DEFAULT_CONF, weights=DEFAULT_WEIGHTS,
                   model_version=DEFAULT_MODEL_VERSION, device="cpu"):
     """image: file path (str/Path) or BGR numpy array. Returns one dict per image."""
     return get_detector(weights, model_version, device).predict(image, image_id, conf_threshold)
@@ -106,7 +110,7 @@ def main():
     ap.add_argument("--source", required=True, help="image file or folder of images")
     ap.add_argument("--out", default="")
     ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--conf", type=float, default=0.25)
+    ap.add_argument("--conf", type=float, default=DEFAULT_CONF)
     ap.add_argument("--weights", default=DEFAULT_WEIGHTS)
     ap.add_argument("--model-version", default=DEFAULT_MODEL_VERSION)
     ap.add_argument("--device", default="cpu")
