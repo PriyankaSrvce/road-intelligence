@@ -78,3 +78,42 @@ class TestDetect:
         resp = api_client.post("/detect")
         assert resp.status_code == 422  # validation error
 
+
+class TestFieldEndpoints:
+    def test_field_summary(self, api_client):
+        resp = api_client.get("/field/summary")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["counts"]["segments"] == 84
+        assert data["counts"]["images"] == 822
+        assert data["counts"]["detections"] == 348
+        assert len(data["km_bins"]) > 0
+
+    def test_field_detections_filter(self, api_client):
+        resp = api_client.get("/field/detections?class_name=pothole&limit=5")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 69
+        assert len(data["items"]) == 5
+        assert all(item["class_name"] == "pothole" for item in data["items"])
+
+    def test_field_surveys_and_route(self, api_client):
+        surveys = api_client.get("/field/surveys")
+        assert surveys.status_code == 200
+        assert surveys.json()["total"] == 5
+
+        route = api_client.get("/field/route")
+        assert route.status_code == 200
+        rdata = route.json()
+        assert rdata["point_count"] == 1777
+        assert rdata["geojson"]["geometry"]["type"] == "LineString"
+
+    def test_field_eval_and_image_security(self, api_client):
+        ev = api_client.get("/field/eval")
+        assert ev.status_code == 200
+        assert len(ev.json()["manual_review"]) == 24
+
+        bad_img = api_client.get("/field/image?path=../../etc/passwd")
+        assert bad_img.status_code == 403
+
+

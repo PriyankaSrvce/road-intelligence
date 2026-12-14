@@ -51,6 +51,12 @@ def _db():
     return get_db()
 
 
+from src.api.field import router as field_router
+from src.api.inspections import router as inspections_router
+app.include_router(field_router)
+app.include_router(inspections_router)
+
+
 # ---------------------------------------------------------------------------
 # Health
 # ---------------------------------------------------------------------------
