@@ -1,11 +1,14 @@
-import { Bell, ChevronDown, Menu, Search } from 'lucide-react'
-import type { FieldSummary, PageKey } from '../types'
+import { Bell, MapPin, Menu, Search } from 'lucide-react'
+import type { CorridorOption, FieldSummary, PageKey } from '../types'
 import { cx } from '../lib/utils'
 
 interface TopBarProps {
   page: PageKey
   online: boolean | null
   summary: FieldSummary | null
+  areas?: CorridorOption[]
+  selectedAreaId?: string
+  onChangeAreaId?: (areaId: string) => void
   onOpenSearch: () => void
   onOpenMobileMenu: () => void
   onNavigate: (page: PageKey) => void
@@ -15,11 +18,17 @@ export default function TopBar({
   page,
   online,
   summary,
+  areas = [],
+  selectedAreaId = 'ALL',
+  onChangeAreaId,
   onOpenSearch,
   onOpenMobileMenu,
   onNavigate,
 }: TopBarProps) {
-  const corridorId = summary?.corridor.corridor_id ?? 'RT_20261015_AM'
+  const corridorId =
+    selectedAreaId && selectedAreaId !== 'ALL'
+      ? selectedAreaId
+      : summary?.corridor.corridor_id ?? 'RT_20261015_AM'
   const distanceKm = summary?.corridor.distance_km ?? 8.33
   const veryPoorCount =
     summary?.condition_distribution.find((b) => b.band === 'very_poor')?.count ?? 0
@@ -100,18 +109,23 @@ export default function TopBar({
           </span>
         </div>
 
-        {/* Corridor Pill */}
-        <button
-          type="button"
-          onClick={() => onNavigate('Geospatial Map')}
-          className="hidden md:flex items-center gap-1.5 px-3 py-1.5 bg-[#F8FAFC] border border-[#E2E8F0] rounded-md hover:bg-[#F1F5F9] transition-colors"
-          title="Open corridor on Geospatial Map"
-        >
-          <span className="font-mono text-xs text-[#172B4D] font-medium">
-            Jnana Ganga → RVCE ({distanceKm.toFixed(2)} km)
-          </span>
-          <ChevronDown className="w-3.5 h-3.5 text-[#64748B]" aria-hidden="true" />
-        </button>
+        {/* Area / Corridor Selector Pill */}
+        <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1 bg-[#F8FAFC] border border-[#E2E8F0] rounded-md">
+          <MapPin className="w-3.5 h-3.5 text-[#0891B2] shrink-0" aria-hidden="true" />
+          <select
+            aria-label="Global area / corridor selector"
+            value={selectedAreaId}
+            onChange={(e) => onChangeAreaId?.(e.target.value)}
+            className="bg-transparent font-mono text-xs text-[#172B4D] font-medium focus:outline-none max-w-[205px]"
+          >
+            <option value="ALL">All Areas ({areas.length || 3})</option>
+            {areas.map((a) => (
+              <option key={a.corridor_id} value={a.corridor_id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </div>
 
         {/* Priority Alert Indicator */}
         <button

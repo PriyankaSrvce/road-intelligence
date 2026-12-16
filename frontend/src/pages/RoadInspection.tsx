@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
+  Box,
   CheckCircle2,
   Clock,
   FileVideo,
@@ -10,22 +11,30 @@ import {
   MapPin,
   Plus,
   RefreshCw,
+  Route as RouteIcon,
+  Save,
   ScanSearch,
   Trash2,
   UploadCloud,
   X,
 } from 'lucide-react'
+import RoutePreviewMap from '../components/RoutePreviewMap'
 import {
+  createAreaCorridor,
   createInspection,
+  deleteInspectionFile,
   getInspectionCorridors,
+  getInspectionPreview,
   getInspectionResults,
   getInspectionStatus,
   listInspections,
   startInspection,
+  updateInspectionPairings,
   uploadInspectionFiles,
 } from '../services/api'
 import type {
   CorridorOption,
+  InspectionPreviewResponse,
   InspectionRecord,
   InspectionResultsResponse,
 } from '../types'
@@ -34,6 +43,7 @@ import { classCode, classColor, cx, formatClassLabel, formatUtcToIst } from '../
 interface RoadInspectionProps {
   onOpenInMap: (results: InspectionResultsResponse) => void
   onOpenInExplorer: (results: InspectionResultsResponse) => void
+  onOpenInPotholeIntelligence?: (detectionId: string, results: InspectionResultsResponse) => void
   onInspectionCompleted?: () => void
 }
 
@@ -47,7 +57,7 @@ interface StagedMediaFile {
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png'])
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.avi'])
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024
-const MAX_VIDEO_BYTES = 1024 * 1024 * 1024
+const MAX_VIDEO_BYTES = 4 * 1024 * 1024 * 1024
 const MAX_GPX_BYTES = 20 * 1024 * 1024
 
 function extOf(name: string): string {
@@ -65,13 +75,18 @@ function formatBytes(bytes: number): string {
 export default function RoadInspection({
   onOpenInMap,
   onOpenInExplorer,
+  onOpenInPotholeIntelligence,
   onInspectionCompleted,
 }: RoadInspectionProps) {
-  // Metadata state
+  // Area & Survey state
   const [name, setName] = useState('')
   const [corridors, setCorridors] = useState<CorridorOption[]>([])
   const [corridorMode, setCorridorMode] = useState<string>('RT_20261015_AM')
-  const [customCorridorId, setCustomCorridorId] = useState('')
+  const [showAddArea, setShowAddArea] = useState(false)
+  const [newAreaName, setNewAreaName] = useState('')
+  const [newAreaNotes, setNewAreaNotes] = useState('')
+  const [addingArea, setAddingArea] = useState(false)
+  const [selectedSurveyId, setSelectedSurveyId] = useState<string>('__new__')
   const [inspectionDate, setInspectionDate] = useState(
     () => new Date().toISOString().slice(0, 10)
   )
@@ -79,11 +94,19 @@ export default function RoadInspection({
   const [manualLon, setManualLon] = useState('')
   const [gpsNote, setGpsNote] = useState('')
 
-  // File queue state
+  // File queue state (supports multiple videos, images, and multiple GPX/TXT GPS files)
   const [stagedFiles, setStagedFiles] = useState<StagedMediaFile[]>([])
-  const [gpxFile, setGpxFile] = useState<File | null>(null)
+  const [gpsFiles, setGpsFiles] = useState<File[]>([])
   const [dragActive, setDragActive] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
+
+  // Staged Preview & Pairing state (before Run / Process Survey)
+  const [preview, setPreview] = useState<InspectionPreviewResponse | null>(null)
+  const [pairingDraft, setPairingDraft] = useState<
+    Record<string, { paired_gps_file_id: string; gps_offset_s: number; video_start_utc: string }>
+  >({})
+  const [savingPairings, setSavingPairings] = useState(false)
+  const [pairingNotice, setPairingNotice] = useState<string | null>(null)
 
   // Submission & polling state
   const [submitting, setSubmitting] = useState(false)
@@ -101,30 +124,49 @@ export default function RoadInspection({
   const stagedRef = useRef<StagedMediaFile[]>([])
   stagedRef.current = stagedFiles
 
-  // Load available corridors and past inspections
-  const refreshMeta = () => {
+  // Load available areas and inspections for the selected area
+  const refreshMeta = (areaId = corridorMode) => {
     getInspectionCorridors()
       .then((res) => {
         setCorridors(res.items)
-        if (res.items.length > 0 && !res.items.some((c) => c.corridor_id === corridorMode)) {
+        if (res.items.length > 0 && !res.items.some((c) => c.corridor_id === areaId)) {
           setCorridorMode(res.items[0].corridor_id)
         }
       })
       .catch(() => {})
-    listInspections()
+    listInspections(areaId)
       .then((res) => setHistory(res.items))
       .catch(() => {})
   }
 
   useEffect(() => {
-    refreshMeta()
+    refreshMeta(corridorMode)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [corridorMode])
+
+  useEffect(() => {
     return () => {
       for (const item of stagedRef.current) {
         if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
       }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  const syncDraftFromPreview = (pv: InspectionPreviewResponse) => {
+    setPreview(pv)
+    const nextDraft: Record<
+      string,
+      { paired_gps_file_id: string; gps_offset_s: number; video_start_utc: string }
+    > = {}
+    for (const m of pv.media_files) {
+      nextDraft[m.file_id] = {
+        paired_gps_file_id: m.paired_gps_file_id || '',
+        gps_offset_s: m.gps_offset_s || 0,
+        video_start_utc: m.video_start_utc || '',
+      }
+    }
+    setPairingDraft(nextDraft)
+  }
 
   // Poll status while queued/processing
   useEffect(() => {
@@ -166,13 +208,13 @@ export default function RoadInspection({
 
     for (const file of incoming) {
       const ext = extOf(file.name)
-      if (ext === '.gpx') {
+      if (ext === '.gpx' || ext === '.txt') {
         if (file.size === 0) {
           errors.push(`"${file.name}" is empty.`)
         } else if (file.size > MAX_GPX_BYTES) {
-          errors.push(`"${file.name}" exceeds 20 MB GPX limit.`)
+          errors.push(`"${file.name}" exceeds 20 MB GPS log limit.`)
         } else {
-          setGpxFile(file)
+          setGpsFiles((prev) => [...prev, file])
         }
         continue
       }
@@ -201,7 +243,7 @@ export default function RoadInspection({
           continue
         }
         if (file.size > MAX_VIDEO_BYTES) {
-          errors.push(`"${file.name}" exceeds 1 GB video limit.`)
+          errors.push(`"${file.name}" exceeds 4 GB video limit.`)
           continue
         }
         nextMedia.push({
@@ -214,7 +256,7 @@ export default function RoadInspection({
       }
 
       errors.push(
-        `Unsupported file "${file.name}". Allowed: JPG, JPEG, PNG images; MP4, MOV, AVI videos; GPX tracks.`
+        `Unsupported file "${file.name}". Allowed: JPG, JPEG, PNG images; MP4, MOV, AVI videos; GPX or TXT GPS logs.`
       )
     }
 
@@ -234,39 +276,73 @@ export default function RoadInspection({
     })
   }
 
-  const handleGpxSelect = (file: File | null) => {
-    if (!file) return
+  const handleGpsSelect = (fileList: FileList | null) => {
+    if (!fileList?.length) return
     setFormError(null)
-    if (extOf(file.name) !== '.gpx') {
-      setFormError(`"${file.name}" is not a .gpx file.`)
-      return
+    const valid: File[] = []
+    const errs: string[] = []
+    for (const file of Array.from(fileList)) {
+      const ext = extOf(file.name)
+      if (ext !== '.gpx' && ext !== '.txt') {
+        errs.push(`"${file.name}" must be a .gpx or .txt GPS recording.`)
+        continue
+      }
+      if (file.size === 0 || file.size > MAX_GPX_BYTES) {
+        errs.push(`"${file.name}" must be between 1 byte and 20 MB.`)
+        continue
+      }
+      valid.push(file)
     }
-    if (file.size === 0 || file.size > MAX_GPX_BYTES) {
-      setFormError(`"${file.name}" must be between 1 byte and 20 MB.`)
-      return
-    }
-    setGpxFile(file)
+    if (valid.length) setGpsFiles((prev) => [...prev, ...valid])
+    if (errs.length) setFormError(errs.join(' '))
   }
 
-  const handleStartInspection = async () => {
-    setFormError(null)
-    if (!name.trim()) {
-      setFormError('Please enter an inspection name.')
+  const handleCreateArea = async () => {
+    if (!newAreaName.trim()) {
+      setFormError('Enter an area name (e.g., Indiranagar or Whitefield).')
       return
     }
-    if (stagedFiles.length === 0) {
-      setFormError('Please upload at least one road image (JPG/PNG) or video (MP4/MOV/AVI).')
-      return
+    setAddingArea(true)
+    setFormError(null)
+    try {
+      const created = await createAreaCorridor({
+        name: newAreaName.trim(),
+        notes: newAreaNotes.trim() || undefined,
+      })
+      setCorridorMode(created.corridor_id)
+      setSelectedSurveyId('__new__')
+      setNewAreaName('')
+      setNewAreaNotes('')
+      setShowAddArea(false)
+      refreshMeta(created.corridor_id)
+    } catch (err: unknown) {
+      setFormError(err instanceof Error ? err.message : 'Failed to create area.')
+    } finally {
+      setAddingArea(false)
+    }
+  }
+
+  const handleStageAndPreview = async (): Promise<string | null> => {
+    setFormError(null)
+    setPairingNotice(null)
+    const usingExisting = selectedSurveyId !== '__new__'
+    if (!usingExisting && !name.trim()) {
+      setFormError('Please enter a survey name or select an existing survey for this area.')
+      return null
+    }
+    if (stagedFiles.length === 0 && gpsFiles.length === 0 && !preview?.media_files.length) {
+      setFormError('Please upload at least one road video (MP4/MOV/AVI) or image (JPG/PNG).')
+      return null
     }
 
     const latStr = manualLat.trim()
     const lonStr = manualLon.trim()
     let parsedLat: number | null = null
     let parsedLon: number | null = null
-    if (latStr !== '' || lonStr !== '') {
+    if (!usingExisting && (latStr !== '' || lonStr !== '')) {
       if (latStr === '' || lonStr === '') {
         setFormError('Enter both Latitude and Longitude, or leave both blank.')
-        return
+        return null
       }
       parsedLat = Number(latStr)
       parsedLon = Number(lonStr)
@@ -279,38 +355,102 @@ export default function RoadInspection({
         parsedLon > 180
       ) {
         setFormError('Coordinates must be valid WGS84 numbers (lat -90..90, lon -180..180).')
-        return
+        return null
       }
     }
-
-    const resolvedCorridor =
-      corridorMode === '__custom__' ? customCorridorId.trim() || null : corridorMode || null
 
     setSubmitting(true)
     setUploadProgress(0)
     setResults(null)
-
     try {
-      const created = await createInspection({
-        name: name.trim(),
-        corridor_id: resolvedCorridor,
-        inspection_date: inspectionDate,
-        manual_lat: parsedLat,
-        manual_lon: parsedLon,
-        gps_note: gpsNote.trim() || null,
-      })
-      setActiveStatus(created)
+      let targetId = usingExisting ? selectedSurveyId : preview?.inspection.inspection_id
+      if (!targetId) {
+        const created = await createInspection({
+          name: name.trim(),
+          corridor_id: corridorMode,
+          inspection_date: inspectionDate,
+          manual_lat: parsedLat,
+          manual_lon: parsedLon,
+          gps_note: gpsNote.trim() || null,
+        })
+        targetId = created.inspection_id
+        setSelectedSurveyId(targetId)
+        setActiveStatus(created)
+      }
 
-      await uploadInspectionFiles(
-        created.inspection_id,
-        stagedFiles.map((s) => s.file),
-        gpxFile,
-        (pct) => setUploadProgress(pct)
+      const filesToSend = [...stagedFiles.map((s) => s.file), ...gpsFiles]
+      if (filesToSend.length > 0) {
+        await uploadInspectionFiles(targetId, filesToSend, null, (pct) => setUploadProgress(pct))
+        setUploadProgress(100)
+        for (const item of stagedFiles) {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+        }
+        setStagedFiles([])
+        setGpsFiles([])
+      }
+
+      const pv = await getInspectionPreview(targetId)
+      syncDraftFromPreview(pv)
+      setSubmitting(false)
+      refreshMeta(corridorMode)
+      return targetId
+    } catch (err: unknown) {
+      setSubmitting(false)
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+      setFormError(
+        detail || (err instanceof Error ? err.message : 'Failed to stage files and load route preview.')
       )
-      setUploadProgress(100)
+      return null
+    }
+  }
 
-      await startInspection(created.inspection_id)
-      const latest = await getInspectionStatus(created.inspection_id)
+  const handleSavePairings = async () => {
+    if (!preview) return
+    setSavingPairings(true)
+    setPairingNotice(null)
+    setFormError(null)
+    try {
+      const payload = Object.entries(pairingDraft).map(([file_id, v]) => ({
+        file_id,
+        paired_gps_file_id: v.paired_gps_file_id || null,
+        gps_offset_s: Number(v.gps_offset_s) || 0,
+        video_start_utc: v.video_start_utc.trim() || null,
+      }))
+      const updated = await updateInspectionPairings(preview.inspection.inspection_id, payload)
+      syncDraftFromPreview(updated)
+      setPairingNotice('Video-GPS pairings and timestamp offsets saved.')
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+      setFormError(detail || 'Failed to save video-GPS pairings.')
+    } finally {
+      setSavingPairings(false)
+    }
+  }
+
+  const handleStartInspection = async () => {
+    setFormError(null)
+    setPairingNotice(null)
+    let targetId = preview?.inspection.inspection_id ?? (selectedSurveyId !== '__new__' ? selectedSurveyId : null)
+
+    if (!targetId || stagedFiles.length > 0 || gpsFiles.length > 0) {
+      targetId = await handleStageAndPreview()
+      if (!targetId) return
+    }
+
+    setSubmitting(true)
+    try {
+      if (Object.keys(pairingDraft).length > 0) {
+        const payload = Object.entries(pairingDraft).map(([file_id, v]) => ({
+          file_id,
+          paired_gps_file_id: v.paired_gps_file_id || null,
+          gps_offset_s: Number(v.gps_offset_s) || 0,
+          video_start_utc: v.video_start_utc.trim() || null,
+        }))
+        await updateInspectionPairings(targetId, payload)
+      }
+
+      await startInspection(targetId)
+      const latest = await getInspectionStatus(targetId)
       setActiveStatus(latest)
 
       if (latest.status === 'completed') {
@@ -318,12 +458,12 @@ export default function RoadInspection({
         setResults(full)
         setSelectedFrameId(full.frames[0]?.frame_id ?? null)
         setSubmitting(false)
-        refreshMeta()
+        refreshMeta(corridorMode)
         onInspectionCompleted?.()
       } else if (latest.status === 'failed') {
         setSubmitting(false)
         setFormError(latest.error_message || 'Inspection processing failed.')
-        refreshMeta()
+        refreshMeta(corridorMode)
       }
     } catch (err: unknown) {
       setSubmitting(false)
@@ -336,9 +476,12 @@ export default function RoadInspection({
 
   const handleLoadPastInspection = async (inspectionId: string) => {
     setFormError(null)
+    setSelectedSurveyId(inspectionId)
     try {
       const status = await getInspectionStatus(inspectionId)
       setActiveStatus(status)
+      const pv = await getInspectionPreview(inspectionId)
+      syncDraftFromPreview(pv)
       if (status.status === 'completed') {
         const full = await getInspectionResults(inspectionId)
         setResults(full)
@@ -356,7 +499,11 @@ export default function RoadInspection({
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
     }
     setStagedFiles([])
-    setGpxFile(null)
+    setGpsFiles([])
+    setSelectedSurveyId('__new__')
+    setPreview(null)
+    setPairingDraft({})
+    setPairingNotice(null)
     setActiveStatus(null)
     setResults(null)
     setUploadProgress(0)
@@ -511,7 +658,7 @@ export default function RoadInspection({
                       Drag and drop road videos or multiple images here
                     </p>
                     <p className="text-xs text-[#64748B] mt-1 m-0">
-                      Images up to 25 MB each (JPG, JPEG, PNG) • Videos up to 1 GB (MP4, MOV, AVI)
+                      Images up to 25 MB each (JPG, JPEG, PNG) • Videos up to 4 GB (MP4, MOV, AVI)
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-2.5 mt-1">
@@ -529,7 +676,7 @@ export default function RoadInspection({
                       disabled={submitting}
                       className="px-3.5 py-2 rounded-md bg-white border border-[#CBD5E1] hover:bg-[#F1F5F9] text-[#172B4D] text-xs font-medium disabled:opacity-50"
                     >
-                      Attach Optional GPX
+                      Attach GPS (.GPX / .TXT)
                     </button>
                   </div>
 
@@ -547,10 +694,11 @@ export default function RoadInspection({
                   <input
                     ref={gpxInputRef}
                     type="file"
-                    accept=".gpx"
+                    multiple
+                    accept=".gpx,.txt,text/plain,application/gpx+xml"
                     className="sr-only"
                     onChange={(e) => {
-                      handleGpxSelect(e.target.files?.[0] ?? null)
+                      handleGpsSelect(e.target.files)
                       e.target.value = ''
                     }}
                   />
@@ -627,8 +775,192 @@ export default function RoadInspection({
                       ))}
                     </ul>
                   )}
+                    <button
+                      type="button"
+                      onClick={handleStageAndPreview}
+                      disabled={submitting || (stagedFiles.length === 0 && gpsFiles.length === 0)}
+                      className="mt-2 py-2 px-3 rounded-md bg-white border border-[#2563EB] text-[#2563EB] hover:bg-blue-50 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
+                    >
+                      <RouteIcon className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Upload Staged Files &amp; Preview Route</span>
+                    </button>
                 </div>
               </section>
+
+              {/* Pre-Processing Video-GPS Pairing, Timestamp Sync & Route Preview */}
+              {preview && (
+                <section className="bg-white rounded-lg border border-[#E2E8F0] p-6 flex flex-col gap-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-[#0891B2]">
+                        Pre-Processing Sync &amp; Route Check
+                      </span>
+                      <h2 className="text-base font-bold text-[#172B4D] m-0">
+                        Video-to-GPS Pairing &amp; Route Preview ({preview.inspection.name})
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleSavePairings}
+                      disabled={savingPairings || preview.media_files.length === 0}
+                      className="px-3 py-1.5 rounded bg-[#0891B2] hover:bg-[#0E7490] text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{savingPairings ? 'Saving...' : 'Save Sync Pairings'}</span>
+                    </button>
+                  </div>
+
+                  {pairingNotice && (
+                    <div className="px-3 py-2 rounded bg-emerald-50 border border-emerald-200 text-xs text-[#166534] font-mono">
+                      {pairingNotice}
+                    </div>
+                  )}
+
+                  <RoutePreviewMap tracks={preview.gps_tracks} bounds={preview.bounds} />
+
+                  {preview.gps_tracks.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {preview.gps_tracks.map((tr) => (
+                        <span
+                          key={tr.track_id}
+                          className="px-2.5 py-1 rounded bg-sky-50 border border-sky-200 font-mono text-[11px] text-[#0891B2]"
+                        >
+                          {tr.original_filename} ({tr.file_format.toUpperCase()}) • {tr.point_count} pts •{' '}
+                          {tr.distance_km} km
+                          {tr.start_time ? ` • ${formatUtcToIst(tr.start_time)}` : ''}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {preview.media_files.length > 0 && (
+                    <div className="overflow-x-auto rounded border border-[#E2E8F0]">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[10px] font-semibold uppercase text-[#64748B]">
+                            <th className="py-2 px-3">Media File</th>
+                            <th className="py-2 px-3">Paired GPS (.gpx / .txt)</th>
+                            <th className="py-2 px-3">Video Start UTC (optional)</th>
+                            <th className="py-2 px-3">Offset (s)</th>
+                            <th className="py-2 px-3 text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#F1F5F9]">
+                          {preview.media_files.map((mf) => {
+                            const draft = pairingDraft[mf.file_id] || {
+                              paired_gps_file_id: '',
+                              gps_offset_s: 0,
+                              video_start_utc: '',
+                            }
+                            return (
+                              <tr key={mf.file_id}>
+                                <td className="py-2 px-3 font-mono text-[11px] text-[#172B4D]">
+                                  <div className="font-semibold">{mf.original_filename}</div>
+                                  <div className="text-[10px] text-[#64748B]">
+                                    {mf.file_kind.toUpperCase()}
+                                    {mf.video_duration_s ? ` • ${mf.video_duration_s}s` : ''} •{' '}
+                                    {mf.sync_status}
+                                  </div>
+                                </td>
+                                <td className="py-2 px-3">
+                                  {mf.file_kind === 'video' ? (
+                                    <select
+                                      aria-label={`GPS track for ${mf.original_filename}`}
+                                      value={draft.paired_gps_file_id}
+                                      onChange={(e) =>
+                                        setPairingDraft((prev) => ({
+                                          ...prev,
+                                          [mf.file_id]: {
+                                            ...draft,
+                                            paired_gps_file_id: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      className="h-8 px-2 rounded border border-[#E2E8F0] bg-white text-xs text-[#172B4D] max-w-[200px]"
+                                    >
+                                      <option value="">— No GPS paired —</option>
+                                      {preview.gps_tracks.map((tr) => (
+                                        <option key={tr.file_id} value={tr.file_id}>
+                                          {tr.original_filename} ({tr.point_count} pts)
+                                        </option>
+                                      ))}
+                                    </select>
+                                  ) : (
+                                    <span className="font-mono text-[11px] text-[#64748B]">
+                                      EXIF / Manual
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-3">
+                                  {mf.file_kind === 'video' ? (
+                                    <input
+                                      type="text"
+                                      placeholder="2026-10-15T03:24:35Z"
+                                      value={draft.video_start_utc}
+                                      onChange={(e) =>
+                                        setPairingDraft((prev) => ({
+                                          ...prev,
+                                          [mf.file_id]: {
+                                            ...draft,
+                                            video_start_utc: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      className="h-8 px-2 rounded border border-[#E2E8F0] bg-white font-mono text-[11px] w-44"
+                                    />
+                                  ) : (
+                                    '—'
+                                  )}
+                                </td>
+                                <td className="py-2 px-3">
+                                  {mf.file_kind === 'video' ? (
+                                    <input
+                                      type="number"
+                                      step={0.5}
+                                      value={draft.gps_offset_s}
+                                      onChange={(e) =>
+                                        setPairingDraft((prev) => ({
+                                          ...prev,
+                                          [mf.file_id]: {
+                                            ...draft,
+                                            gps_offset_s: Number(e.target.value),
+                                          },
+                                        }))
+                                      }
+                                      className="h-8 px-2 rounded border border-[#E2E8F0] bg-white font-mono text-[11px] w-20"
+                                    />
+                                  ) : (
+                                    '—'
+                                  )}
+                                </td>
+                                <td className="py-2 px-3 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await deleteInspectionFile(
+                                        preview.inspection.inspection_id,
+                                        mf.file_id
+                                      )
+                                      const pv = await getInspectionPreview(
+                                        preview.inspection.inspection_id
+                                      )
+                                      syncDraftFromPreview(pv)
+                                    }}
+                                    className="p-1 text-[#64748B] hover:text-[#DC2626]"
+                                    title="Remove uploaded file"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                  </button>
+                                </td>
+                              </tr>
+                            )
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              )}
             </div>
 
             {/* Right Column: Inspection Metadata + Submit */}
@@ -645,99 +977,174 @@ export default function RoadInspection({
 
                 <div className="flex flex-col gap-3">
                   <div>
-                    <label
-                      htmlFor="insp-name"
-                      className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B] mb-1"
-                    >
-                      Inspection Name *
-                    </label>
-                    <input
-                      id="insp-name"
-                      type="text"
-                      value={name}
-                      onChange={(e) => setName(e.target.value)}
-                      placeholder="e.g., Mysore Rd Morning Check"
-                      className="w-full h-9 px-3 rounded border border-[#E2E8F0] bg-white text-xs text-[#172B4D] focus:border-[#2563EB] focus:outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="insp-corridor"
-                      className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B] mb-1"
-                    >
-                      Survey / Corridor
-                    </label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label
+                        htmlFor="insp-corridor"
+                        className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]"
+                      >
+                        Road Survey Area / Corridor
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setShowAddArea((v) => !v)}
+                        className="text-[11px] font-semibold text-[#2563EB] hover:underline flex items-center gap-1"
+                      >
+                        <Plus className="w-3 h-3" aria-hidden="true" />
+                        <span>{showAddArea ? 'Cancel' : 'Add Area'}</span>
+                      </button>
+                    </div>
                     <select
                       id="insp-corridor"
                       value={corridorMode}
-                      onChange={(e) => setCorridorMode(e.target.value)}
+                      onChange={(e) => {
+                        setCorridorMode(e.target.value)
+                        setSelectedSurveyId('__new__')
+                        setPreview(null)
+                      }}
                       className="w-full h-9 px-3 rounded border border-[#E2E8F0] bg-white text-xs text-[#172B4D] focus:border-[#2563EB] focus:outline-none"
                     >
                       {corridors.map((c) => (
                         <option key={c.corridor_id} value={c.corridor_id}>
-                          {c.corridor_id} — {c.name}
+                          {c.name} ({c.corridor_id})
                         </option>
                       ))}
-                      <option value="__custom__">+ Custom / New Corridor ID</option>
                     </select>
                   </div>
 
-                  {corridorMode === '__custom__' && (
-                    <div>
-                      <label
-                        htmlFor="insp-custom-corridor"
-                        className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B] mb-1"
-                      >
-                        Custom Corridor ID
-                      </label>
+                  {showAddArea && (
+                    <div className="p-3 rounded-md bg-[#F8FAFC] border border-[#CBD5E1] flex flex-col gap-2">
                       <input
-                        id="insp-custom-corridor"
                         type="text"
-                        value={customCorridorId}
-                        onChange={(e) => setCustomCorridorId(e.target.value)}
-                        placeholder="e.g., BLR_NEW_01"
-                        className="w-full h-9 px-3 rounded border border-[#E2E8F0] bg-white font-mono text-xs text-[#172B4D] focus:border-[#2563EB] focus:outline-none"
+                        value={newAreaName}
+                        onChange={(e) => setNewAreaName(e.target.value)}
+                        placeholder="New Area Name (e.g., Indiranagar 100ft Rd)"
+                        className="w-full h-8 px-2.5 rounded border border-[#E2E8F0] bg-white text-xs text-[#172B4D]"
                       />
+                      <input
+                        type="text"
+                        value={newAreaNotes}
+                        onChange={(e) => setNewAreaNotes(e.target.value)}
+                        placeholder="Optional area notes"
+                        className="w-full h-8 px-2.5 rounded border border-[#E2E8F0] bg-white text-xs text-[#172B4D]"
+                      />
+                      <button
+                        type="button"
+                        disabled={addingArea || !newAreaName.trim()}
+                        onClick={handleCreateArea}
+                        className="py-1.5 px-3 rounded bg-[#2563EB] text-white text-xs font-semibold hover:bg-[#1D4ED8] disabled:opacity-50"
+                      >
+                        {addingArea ? 'Creating...' : 'Save New Area'}
+                      </button>
                     </div>
                   )}
 
                   <div>
                     <label
-                      htmlFor="insp-date"
+                      htmlFor="insp-survey-select"
                       className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B] mb-1"
                     >
-                      Inspection Date
+                      Target Survey in Area
                     </label>
-                    <input
-                      id="insp-date"
-                      type="date"
-                      value={inspectionDate}
-                      onChange={(e) => setInspectionDate(e.target.value)}
-                      className="w-full h-9 px-3 rounded border border-[#E2E8F0] bg-white font-mono text-xs text-[#172B4D] focus:border-[#2563EB] focus:outline-none"
-                    />
+                    <select
+                      id="insp-survey-select"
+                      value={selectedSurveyId}
+                      onChange={async (e) => {
+                        const val = e.target.value
+                        setSelectedSurveyId(val)
+                        if (val === '__new__') {
+                          setPreview(null)
+                          setPairingDraft({})
+                        } else {
+                          const pv = await getInspectionPreview(val)
+                          syncDraftFromPreview(pv)
+                        }
+                      }}
+                      className="w-full h-9 px-3 rounded border border-[#E2E8F0] bg-white text-xs text-[#172B4D] focus:border-[#2563EB] focus:outline-none"
+                    >
+                      <option value="__new__">+ Create New Survey in This Area</option>
+                      {history.map((h) => (
+                        <option key={h.inspection_id} value={h.inspection_id}>
+                          {h.name} ({h.inspection_date} • {h.status})
+                        </option>
+                      ))}
+                    </select>
                   </div>
 
-                  <div className="pt-2 border-t border-[#F1F5F9]">
-                    <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B] mb-1.5">
-                      Optional GPX Track (.gpx)
-                    </span>
-                    {gpxFile ? (
-                      <div className="flex items-center justify-between p-2.5 rounded border border-cyan-200 bg-sky-50 text-xs">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <MapPin className="w-4 h-4 text-[#0891B2] shrink-0" aria-hidden="true" />
-                          <span className="font-mono text-[#172B4D] truncate">
-                            {gpxFile.name} ({formatBytes(gpxFile.size)})
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setGpxFile(null)}
-                          className="text-[#64748B] hover:text-[#DC2626]"
-                          aria-label="Remove GPX file"
+                  {selectedSurveyId === '__new__' && (
+                    <>
+                      <div>
+                        <label
+                          htmlFor="insp-name"
+                          className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B] mb-1"
                         >
-                          <X className="w-4 h-4" aria-hidden="true" />
-                        </button>
+                          New Survey Name *
+                        </label>
+                        <input
+                          id="insp-name"
+                          type="text"
+                          value={name}
+                          onChange={(e) => setName(e.target.value)}
+                          placeholder="e.g., Uttarahalli Main Rd Run 1"
+                          className="w-full h-9 px-3 rounded border border-[#E2E8F0] bg-white text-xs text-[#172B4D] focus:border-[#2563EB] focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="insp-date"
+                          className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B] mb-1"
+                        >
+                          Survey Date
+                        </label>
+                        <input
+                          id="insp-date"
+                          type="date"
+                          value={inspectionDate}
+                          onChange={(e) => setInspectionDate(e.target.value)}
+                          className="w-full h-9 px-3 rounded border border-[#E2E8F0] bg-white font-mono text-xs text-[#172B4D] focus:border-[#2563EB] focus:outline-none"
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  <div className="pt-2 border-t border-[#F1F5F9]">
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
+                        GPS Recordings (.gpx / .txt)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => gpxInputRef.current?.click()}
+                        className="text-[11px] font-semibold text-[#0891B2] hover:underline"
+                      >
+                        + Add GPS File(s)
+                      </button>
+                    </div>
+                    {gpsFiles.length > 0 ? (
+                      <div className="flex flex-col gap-1.5">
+                        {gpsFiles.map((gf, idx) => (
+                          <div
+                            key={`${gf.name}-${idx}`}
+                            className="flex items-center justify-between p-2 rounded border border-cyan-200 bg-sky-50 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <MapPin className="w-3.5 h-3.5 text-[#0891B2] shrink-0" aria-hidden="true" />
+                              <span className="font-mono text-[#172B4D] truncate text-[11px]">
+                                {gf.name} ({formatBytes(gf.size)})
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGpsFiles((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="text-[#64748B] hover:text-[#DC2626]"
+                              aria-label={`Remove ${gf.name}`}
+                            >
+                              <X className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        ))}
                       </div>
                     ) : (
                       <button
@@ -745,8 +1152,8 @@ export default function RoadInspection({
                         onClick={() => gpxInputRef.current?.click()}
                         className="w-full py-2 px-3 rounded border border-[#E2E8F0] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-xs font-medium text-[#172B4D] text-left flex items-center justify-between"
                       >
-                        <span>Attach GPX track for timestamp geotagging</span>
-                        <span className="font-mono text-[10px] text-[#0891B2]">.GPX</span>
+                        <span>Attach GPX or TXT GPS tracks (multiple supported)</span>
+                        <span className="font-mono text-[10px] text-[#0891B2]">.GPX / .TXT</span>
                       </button>
                     )}
                   </div>
@@ -813,12 +1220,16 @@ export default function RoadInspection({
 
                 <button
                   type="button"
-                  disabled={submitting || stagedFiles.length === 0 || !name.trim()}
+                  disabled={
+                    submitting ||
+                    (stagedFiles.length === 0 && !(preview && preview.media_files.length > 0)) ||
+                    (selectedSurveyId === '__new__' && !name.trim())
+                  }
                   onClick={handleStartInspection}
                   className="w-full py-2.5 px-4 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-50 transition-colors"
                 >
                   <ScanSearch className="w-4 h-4" aria-hidden="true" />
-                  <span>{submitting ? 'Processing Inspection...' : 'Start Inspection'}</span>
+                  <span>{submitting ? 'Processing Survey...' : 'Run / Process Survey (YOLOv8s)'}</span>
                 </button>
               </section>
 
@@ -1212,12 +1623,13 @@ export default function RoadInspection({
                           <th scope="col" className="py-2.5 px-3">Area Ratio</th>
                           <th scope="col" className="py-2.5 px-3">GPS Status</th>
                           <th scope="col" className="py-2.5 px-3">Segment</th>
+                          <th scope="col" className="py-2.5 px-3 text-right">3D Analysis</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#F1F5F9] font-mono text-[11px]">
                         {selectedFrameDetections.length === 0 ? (
                           <tr>
-                            <td colSpan={7} className="py-4 px-3 text-center text-[#64748B] font-sans">
+                            <td colSpan={8} className="py-4 px-3 text-center text-[#64748B] font-sans">
                               No defects detected on this frame at confidence ≥{' '}
                               {results.model.conf_threshold}.
                             </td>
@@ -1253,6 +1665,25 @@ export default function RoadInspection({
                                 </td>
                                 <td className="py-2 px-3 text-[#0891B2]">
                                   {d.segment_id ?? '—'}
+                                </td>
+                                <td className="py-2 px-3 text-right font-sans">
+                                  {onOpenInPotholeIntelligence && results && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onOpenInPotholeIntelligence(d.detection_id, results)
+                                      }
+                                      className={cx(
+                                        'inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold border transition-colors',
+                                        d.class_name === 'pothole'
+                                          ? 'bg-[#0891B2] text-white border-[#0891B2] hover:bg-[#0E7490]'
+                                          : 'bg-white text-[#2563EB] border-[#E2E8F0] hover:bg-blue-50'
+                                      )}
+                                    >
+                                      <Box className="w-3 h-3" aria-hidden="true" />
+                                      <span>3D Cavity</span>
+                                    </button>
+                                  )}
                                 </td>
                               </tr>
                             )

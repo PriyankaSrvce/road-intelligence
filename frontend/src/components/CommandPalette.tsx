@@ -15,7 +15,8 @@ interface CommandPaletteProps {
 const MODULES: Array<{ page: PageKey; desc: string }> = [
   { page: 'Overview', desc: 'Network metrics, class distribution & GNSS status' },
   { page: 'Road Inspection', desc: 'Upload road videos/images & run YOLOv8s inspection' },
-  { page: 'Geospatial Map', desc: 'Interactive GPX corridor map & segment telemetry' },
+  { page: 'Geospatial Map', desc: 'MapLibre GL JS corridor, satellite/hybrid & heatmap' },
+  { page: 'Pothole Intelligence', desc: '3D cavity mesh simulation, volume & monocular depth' },
   { page: 'Detection Explorer', desc: 'Frame inspection, bounding boxes & triage' },
   { page: 'Surveys', desc: 'Clips manifest, extraction pipeline & audit log' },
   { page: 'Analytics', desc: 'Spatial density, chainage profile & triage matrix' },

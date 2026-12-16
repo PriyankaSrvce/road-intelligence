@@ -2,6 +2,7 @@ export type PageKey =
   | 'Overview'
   | 'Road Inspection'
   | 'Geospatial Map'
+  | 'Pothole Intelligence'
   | 'Detection Explorer'
   | 'Surveys'
   | 'Analytics'
@@ -39,6 +40,8 @@ export interface ConditionStat {
 export interface RoadSegmentItem {
   segment_id: string
   corridor_id: string
+  osm_way_id?: number | null
+  road_name?: string | null
   road_type: string | null
   length_m: number
   start_km: number
@@ -261,6 +264,9 @@ export type TriageDecision = 'verified' | 'false_positive' | 'work_order'
 export interface CorridorOption {
   corridor_id: string
   name: string
+  notes?: string | null
+  is_baseline?: boolean
+  survey_count?: number
 }
 
 export type InspectionStatusType =
@@ -373,8 +379,280 @@ export interface InspectionResultsResponse {
     original_filename: string
     file_kind: string
     size_bytes: number
+    paired_gps_file_id?: string | null
+    gps_offset_s?: number
+    video_start_utc?: string | null
+    video_duration_s?: number | null
     url: string | null
+  }>
+  routes?: Array<{
+    track_id: string
+    file_id: string
+    original_filename: string
+    file_format: string
+    point_count: number
+    distance_km: number
+    start_time: string | null
+    end_time: string | null
+    bounds: { min_lat: number; max_lat: number; min_lon: number; max_lon: number } | null
+    geojson: GpsTrackPreview['geojson']
   }>
   frames: InspectionFrame[]
   detections: InspectionDetection[]
+}
+
+export interface GpsTrackPreview {
+  track_id: string
+  file_id: string
+  original_filename: string
+  file_format: string
+  point_count: number
+  distance_km: number
+  start_time: string | null
+  end_time: string | null
+  bounds: { min_lat: number; max_lat: number; min_lon: number; max_lon: number } | null
+  geojson: {
+    type: 'Feature'
+    properties: Record<string, unknown>
+    geometry: { type: 'LineString' | 'Point'; coordinates: [number, number][] | [number, number] }
+  }
+}
+
+export interface InspectionPreviewResponse {
+  inspection: InspectionRecord
+  media_files: Array<{
+    file_id: string
+    original_filename: string
+    file_kind: 'image' | 'video'
+    size_bytes: number
+    video_duration_s: number | null
+    paired_gps_file_id: string | null
+    gps_offset_s: number
+    video_start_utc: string | null
+    sync_status: string
+    url: string | null
+  }>
+  gps_tracks: GpsTrackPreview[]
+  bounds: { min_lat: number; max_lat: number; min_lon: number; max_lon: number } | null
+}
+
+export interface GisScopeSurveyOption {
+  inspection_id: string
+  name: string
+  corridor_id: string | null
+  inspection_date: string
+  status: string
+  total_detections: number
+  geotagged_detections?: number
+  is_baseline?: boolean
+}
+
+export interface GisScopeRoute {
+  track_id: string
+  inspection_id: string
+  corridor_id: string | null
+  label: string
+  distance_km: number
+  point_count: number
+  geojson: {
+    type: 'Feature'
+    properties: Record<string, unknown>
+    geometry: { type: 'LineString' | 'Point'; coordinates: [number, number][] | [number, number] }
+  }
+}
+
+export interface GisScopeResponse {
+  corridor_id: string
+  inspection_id: string
+  include_baseline_segments: boolean
+  areas: CorridorOption[]
+  surveys: GisScopeSurveyOption[]
+  routes: GisScopeRoute[]
+  detections: FieldDetection[]
+  playback_track: Array<{ lon: number; lat: number; ts: string | null }>
+  bounds: { min_lat: number; max_lat: number; min_lon: number; max_lon: number } | null
+}
+
+export type SurfaceShape = 'elliptical' | 'circular' | 'irregular'
+export type ProfileType = 'parabolic' | 'conical' | 'flat_bottom' | 'irregular_bowl'
+
+export interface MaintenanceRecommendation {
+  priority: 'high' | 'moderate' | 'low' | string
+  action_title: string
+  rationale: string
+  recommended_steps: string[]
+  triggers: string[]
+  simulated_material_note: string | null
+  disclaimer: string
+}
+
+export interface SegmentDetailResponse {
+  segment_id: string
+  corridor_id: string
+  osm_way_id: number | null
+  road_name: string | null
+  road_type: string | null
+  length_m: number
+  score: number | null
+  band: string | null
+  n_defects: number
+  defect_density: number
+  survey_date: string | null
+  coordinates: [number, number][]
+  class_breakdown: Record<string, number>
+  detections: Array<{
+    detection_id: string
+    class_name: string
+    conf: number | null
+    lat: number | null
+    lon: number | null
+    t_s: number | null
+    utc_time: string | null
+    image_url: string | null
+  }>
+  maintenance: MaintenanceRecommendation
+}
+
+export interface PotholeCatalogItem {
+  detection_id: string
+  source_type: 'field_csv' | 'inspection'
+  inspection_id: string | null
+  inspection_name: string | null
+  frame_id: string
+  image_path: string
+  class_id: number
+  class_name: string
+  confidence: number | null
+  x_min: number | null
+  y_min: number | null
+  x_max: number | null
+  y_max: number | null
+  area_ratio: number | null
+  model_version: string
+  gps_tagged: boolean
+  lat: number | null
+  lon: number | null
+  segment_id: string | null
+  captured_at: string | null
+  t_s: number | null
+  image_width: number | null
+  image_height: number | null
+  original_url: string | null
+  annotated_url: string | null
+}
+
+export interface PotholeSimulationResponse {
+  simulation_id: string | null
+  measurement_id: string | null
+  created_at: string
+  detection_id: string | null
+  is_simulated: boolean
+  status_label: string
+  inputs: {
+    length_cm: number
+    width_cm: number
+    effective_length_cm: number
+    effective_width_cm: number
+    max_depth_cm: number
+    surface_shape: SurfaceShape
+    profile_type: ProfileType
+    grid_resolution: number
+  }
+  metrics: {
+    volume_cm3: number
+    volume_liters: number
+    volume_m3: number
+    surface_area_cm2: number
+    mean_depth_cm: number
+    max_depth_cm: number
+  }
+  mesh: {
+    x_coords_cm: number[]
+    y_coords_cm: number[]
+    depth_grid_cm: number[][]
+  }
+  cross_sections: {
+    longitudinal_x: Array<{ pos_cm: number; depth_cm: number }>
+    transverse_y: Array<{ pos_cm: number; depth_cm: number }>
+  }
+  methodology: string
+  limitations: string
+  maintenance: MaintenanceRecommendation
+}
+
+export interface PotholeDepthResult {
+  depth_id: string
+  detection_id: string
+  created_at: string
+  status: 'completed' | 'model_unavailable' | 'failed' | string
+  is_experimental: boolean
+  metric_scale_calibrated: boolean
+  status_label: string
+  model_id: string
+  model_name: string
+  physical_depth_cm?: null
+  physical_volume_cm3?: null
+  physical_volume_liters?: null
+  rel_depth_min: number | null
+  rel_depth_max: number | null
+  rel_depth_mean: number | null
+  bbox_rel_depression: number | null
+  depth_map_url: string | null
+  limitations: string
+}
+
+export interface PotholeDetailResponse {
+  detection: PotholeCatalogItem
+  segment: {
+    segment_id: string
+    corridor_id: string
+    osm_way_id: number | null
+    road_name: string | null
+    road_type: string | null
+    length_m: number
+    score: number | null
+    band: string | null
+    n_defects: number | null
+    defect_density: number | null
+  } | null
+  nearby_defects_count: number
+  measurement_status: {
+    physical_dimensions_available: boolean
+    sensor_type: string
+    confidence_and_limitations: string
+  }
+  simulations: Array<{
+    simulation_id: string
+    length_cm: number
+    width_cm: number
+    max_depth_cm: number
+    surface_shape: SurfaceShape
+    profile_type: ProfileType
+    volume_cm3: number
+    volume_liters: number
+    volume_m3: number
+    surface_area_cm2: number
+    mean_depth_cm: number
+    status_label: string
+    created_at: string
+  }>
+  measurements: Array<Record<string, unknown>>
+  depth_estimation_results: PotholeDepthResult[]
+  capabilities: {
+    has_torch: boolean
+    has_transformers: boolean
+    has_timm: boolean
+    metric_calibration_available: boolean
+    models: Array<{
+      id: string
+      name: string
+      backend: string
+      package_installed: boolean
+      weights_cached: boolean
+      ready_offline: boolean
+      metric_scale: boolean
+    }>
+    limitations: string
+  }
+  maintenance: MaintenanceRecommendation
 }

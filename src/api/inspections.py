@@ -38,7 +38,13 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from src.db.db import get_db, is_postgres
-from src.gis.matcher import GpsPoint, match_to_segment, parse_gpx
+from src.gis.matcher import (
+    GpsPoint,
+    haversine,
+    match_to_segment,
+    parse_gpx,
+    parse_gps_file,
+)
 from src.vision.inference import (
     DEFAULT_CONF,
     DEFAULT_MODEL_VERSION,
@@ -54,10 +60,31 @@ REAL_DB_PATH = DATA_DIR / "roads_real.db"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi"}
-GPX_EXTS = {".gpx"}
+GPX_EXTS = {".gpx", ".txt"}
+
+PRESET_AREAS: list[dict[str, Any]] = [
+    {
+        "corridor_id": "RT_20261015_AM",
+        "name": "Jnanabharathi / Jnana Ganga Nagar",
+        "notes": "Existing baseline survey corridor (84 segments, 348 detections, 8.33 km).",
+        "is_baseline": True,
+    },
+    {
+        "corridor_id": "AREA_UTTARAHALLI",
+        "name": "Uttarahalli",
+        "notes": "Uttarahalli road survey area.",
+        "is_baseline": False,
+    },
+    {
+        "corridor_id": "AREA_RAJAJINAGAR",
+        "name": "Rajajinagar",
+        "notes": "Rajajinagar road survey area.",
+        "is_baseline": False,
+    },
+]
 
 MAX_IMAGE_BYTES = 25 * 1024 * 1024       # 25 MB
-MAX_VIDEO_BYTES = 1024 * 1024 * 1024     # 1 GB
+MAX_VIDEO_BYTES = 4 * 1024 * 1024 * 1024 # 4 GB (supports multi-GB dashcam clips)
 MAX_GPX_BYTES = 20 * 1024 * 1024         # 20 MB
 CHUNK_SIZE = 1024 * 1024                 # 1 MB streaming chunks
 
@@ -170,9 +197,45 @@ def _ensure_inspection_tables(db) -> None:
             lon REAL,
             segment_id TEXT
         )""",
+        """CREATE TABLE IF NOT EXISTS inspection_gps_tracks (
+            track_id TEXT PRIMARY KEY,
+            inspection_id TEXT NOT NULL,
+            file_id TEXT NOT NULL,
+            original_filename TEXT NOT NULL,
+            file_format TEXT NOT NULL,
+            point_count INTEGER NOT NULL,
+            distance_km REAL NOT NULL DEFAULT 0,
+            start_time TEXT,
+            end_time TEXT,
+            bounds_json TEXT,
+            track_geojson TEXT NOT NULL,
+            points_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )""",
     ]
     for sql in stmts:
         db.execute(sql)
+
+    # Additive, non-destructive column upgrades for existing inspection_files tables
+    existing_cols: set[str] = set()
+    if is_postgres():
+        rows = db.fetch_all(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'inspection_files'"
+        )
+        existing_cols = {r["column_name"] for r in rows}
+    else:
+        rows = db.fetch_all("PRAGMA table_info(inspection_files)")
+        existing_cols = {r["name"] for r in rows}
+
+    add_cols = [
+        ("paired_gps_file_id", "TEXT"),
+        ("gps_offset_s", "REAL DEFAULT 0.0"),
+        ("video_start_utc", "TEXT"),
+        ("video_duration_s", "REAL"),
+    ]
+    for col_name, col_type in add_cols:
+        if col_name not in existing_cols:
+            db.execute(f"ALTER TABLE inspection_files ADD COLUMN {col_name} {col_type}")
 
 
 def _to_storage_ref(path: Path) -> str:
@@ -208,11 +271,11 @@ def _classify_upload(filename: str | None, content_type: str | None) -> tuple[st
             raise HTTPException(400, f"Invalid content type '{content_type}' for video '{filename}'.")
         return "video", ext
     if ext in GPX_EXTS:
-        return "gpx", ext
+        return ("txt_gps" if ext == ".txt" else "gpx"), ext
     raise HTTPException(
         400,
         f"Unsupported file type '{ext or 'unknown'}' for '{filename}'. "
-        "Allowed: images (.jpg, .jpeg, .png), videos (.mp4, .mov, .avi), GPX (.gpx).",
+        "Allowed: images (.jpg, .jpeg, .png), videos (.mp4, .mov, .avi), GPS tracks (.gpx, .txt).",
     )
 
 
@@ -346,13 +409,159 @@ def _load_segments_for_matching(db, corridor_id: str | None) -> list[dict[str, A
     return []
 
 
+def _probe_video_duration_s(video_path: Path) -> float | None:
+    """Inspect video duration in seconds via OpenCV without extracting frames."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return None
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0
+        if fps > 0 and frames > 0:
+            return round(float(frames / fps), 2)
+        return None
+    finally:
+        cap.release()
+
+
+def _serialize_gps_track(
+    file_id: str,
+    inspection_id: str,
+    original_filename: str,
+    file_format: str,
+    points: list[GpsPoint],
+) -> dict[str, Any]:
+    """Compute distance, bounds, GeoJSON LineString, and serializable point records."""
+    coords = [[round(pt.lon, 7), round(pt.lat, 7)] for pt in points]
+    lats = [pt.lat for pt in points]
+    lons = [pt.lon for pt in points]
+    total_m = 0.0
+    for i in range(len(points) - 1):
+        total_m += haversine(points[i].lat, points[i].lon, points[i + 1].lat, points[i + 1].lon)
+    timed = [pt.timestamp for pt in points if pt.timestamp is not None]
+    start_iso = timed[0].astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if timed else None
+    end_iso = timed[-1].astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if timed else None
+    bounds = {
+        "min_lat": min(lats),
+        "max_lat": max(lats),
+        "min_lon": min(lons),
+        "max_lon": max(lons),
+    }
+    geojson = {
+        "type": "Feature",
+        "properties": {
+            "track_id": f"TRK-{file_id}",
+            "file_id": file_id,
+            "filename": original_filename,
+            "format": file_format,
+            "distance_km": round(total_m / 1000.0, 2),
+        },
+        "geometry": {
+            "type": "LineString" if len(coords) >= 2 else "Point",
+            "coordinates": coords if len(coords) >= 2 else coords[0],
+        },
+    }
+    serialized_pts = [
+        {
+            "lat": round(pt.lat, 7),
+            "lon": round(pt.lon, 7),
+            "ts": pt.timestamp.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if pt.timestamp
+            else None,
+            "ele": pt.elevation,
+        }
+        for pt in points
+    ]
+    return {
+        "track_id": f"TRK-{file_id}",
+        "inspection_id": inspection_id,
+        "file_id": file_id,
+        "original_filename": original_filename,
+        "file_format": file_format,
+        "point_count": len(points),
+        "distance_km": round(total_m / 1000.0, 2),
+        "start_time": start_iso,
+        "end_time": end_iso,
+        "bounds": bounds,
+        "geojson": geojson,
+        "points": serialized_pts,
+    }
+
+
+def _points_from_track_row(track_row: dict[str, Any]) -> list[GpsPoint]:
+    raw = json.loads(track_row["points_json"])
+    pts: list[GpsPoint] = []
+    for item in raw:
+        ts = None
+        if item.get("ts"):
+            try:
+                ts = dt.datetime.fromisoformat(item["ts"].replace("Z", "+00:00"))
+            except ValueError:
+                ts = None
+        pts.append(
+            GpsPoint(
+                lat=float(item["lat"]),
+                lon=float(item["lon"]),
+                timestamp=ts,
+                elevation=item.get("ele"),
+            )
+        )
+    return pts
+
+
+def _auto_pair_videos_and_gps(db, inspection_id: str) -> None:
+    """Pair unpaired video files with uploaded GPS tracks by filename stem or unique track."""
+    p = _ph()
+    files = db.fetch_all(
+        f"SELECT * FROM inspection_files WHERE inspection_id = {p} ORDER BY created_at",
+        (inspection_id,),
+    )
+    gps_files = [f for f in files if f["file_kind"] in ("gpx", "txt_gps")]
+    videos = [f for f in files if f["file_kind"] == "video"]
+    if not gps_files or not videos:
+        return
+
+    def _tokens(filename: str) -> set[str]:
+        stem = Path(filename).stem.lower()
+        return {t for t in re.split(r"[^a-z0-9]+", stem) if len(t) >= 3}
+
+    for vid in videos:
+        if vid.get("paired_gps_file_id") and any(
+            g["file_id"] == vid["paired_gps_file_id"] for g in gps_files
+        ):
+            continue
+        chosen_id: str | None = None
+        v_stem = Path(vid["original_filename"]).stem.lower()
+        v_toks = _tokens(vid["original_filename"])
+        best_score = 0
+        for gf in gps_files:
+            g_stem = Path(gf["original_filename"]).stem.lower()
+            if g_stem == v_stem:
+                chosen_id = gf["file_id"]
+                break
+            score = len(v_toks & _tokens(gf["original_filename"]))
+            if score > best_score:
+                best_score = score
+                chosen_id = gf["file_id"]
+        if chosen_id is None and len(gps_files) == 1:
+            chosen_id = gps_files[0]["file_id"]
+        if chosen_id:
+            db.execute(
+                f"UPDATE inspection_files SET paired_gps_file_id = {p} WHERE file_id = {p}",
+                (chosen_id, vid["file_id"]),
+            )
+
+
 def _interpolate_gpx(
     gpx_points: list[GpsPoint],
     t_s: float | None,
+    video_start_utc: str | None = None,
+    gps_offset_s: float = 0.0,
 ) -> tuple[float | None, float | None, str | None]:
-    """Interpolate (lat, lon, captured_at_iso) along GPX points for timestamp offset t_s.
+    """Interpolate (lat, lon, captured_at_iso) along GPS points for timestamp offset t_s.
 
-    Returns (None, None, None) if interpolation is not possible without fabrication.
+    Supports explicit video_start_utc + gps_offset_s alignment, otherwise aligns t_s=0
+    to the start of the GPS track (plus gps_offset_s). Never extrapolates outside bounds.
     """
     if not gpx_points:
         return None, None, None
@@ -366,8 +575,16 @@ def _interpolate_gpx(
     if len(timed) < 2 or t_s is None:
         return None, None, None
 
-    t0 = timed[0].timestamp.timestamp()
-    target = t0 + t_s
+    base_epoch: float
+    if video_start_utc:
+        try:
+            base_epoch = dt.datetime.fromisoformat(video_start_utc.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            base_epoch = timed[0].timestamp.timestamp()
+    else:
+        base_epoch = timed[0].timestamp.timestamp()
+
+    target = base_epoch + float(t_s) + float(gps_offset_s or 0.0)
     times = np.array([p.timestamp.timestamp() for p in timed], dtype=float)
     if target < times[0] or target > times[-1]:
         return None, None, None
@@ -436,6 +653,23 @@ class CreateInspectionRequest(BaseModel):
     gps_note: str | None = Field(default=None, max_length=300)
 
 
+class CreateAreaRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    corridor_id: str | None = Field(default=None, max_length=60)
+    notes: str | None = Field(default=None, max_length=300)
+
+
+class VideoPairingItem(BaseModel):
+    file_id: str
+    paired_gps_file_id: str | None = None
+    gps_offset_s: float = 0.0
+    video_start_utc: str | None = None
+
+
+class UpdatePairingsRequest(BaseModel):
+    pairings: list[VideoPairingItem]
+
+
 # ---------------------------------------------------------------------------
 # Background Processing Pipeline
 # ---------------------------------------------------------------------------
@@ -484,6 +718,7 @@ def _process_inspection(inspection_id: str) -> None:
             message="Preparing uploaded media and GPX track...",
         )
 
+        _auto_pair_videos_and_gps(db, inspection_id)
         files = db.fetch_all(
             f"SELECT * FROM inspection_files WHERE inspection_id = {p} ORDER BY created_at",
             (inspection_id,),
@@ -492,11 +727,29 @@ def _process_inspection(inspection_id: str) -> None:
         if not media_files:
             raise ValueError("No image or video files uploaded for this inspection.")
 
-        gpx_points: list[GpsPoint] = []
-        if insp.get("gpx_path"):
+        track_rows = db.fetch_all(
+            f"SELECT * FROM inspection_gps_tracks WHERE inspection_id = {p} ORDER BY created_at",
+            (inspection_id,),
+        )
+        tracks_by_file_id: dict[str, dict[str, Any]] = {}
+        for tr in track_rows:
+            tracks_by_file_id[tr["file_id"]] = {
+                "format": tr["file_format"],
+                "points": _points_from_track_row(tr),
+            }
+
+        # Fallback legacy GPX points if inspection_gps_tracks is empty
+        fallback_points: list[GpsPoint] = []
+        fallback_fmt = "gpx"
+        if track_rows:
+            first_tr = track_rows[0]
+            fallback_points = tracks_by_file_id[first_tr["file_id"]]["points"]
+            fallback_fmt = tracks_by_file_id[first_tr["file_id"]]["format"]
+        elif insp.get("gpx_path"):
             gpx_file = _from_storage_ref(insp["gpx_path"])
             if gpx_file.exists():
-                gpx_points = parse_gpx(gpx_file)
+                fallback_points = parse_gps_file(gpx_file)
+                fallback_fmt = "txt" if gpx_file.suffix.lower() == ".txt" else "gpx"
 
         insp_dir = INSPECTIONS_DIR / inspection_id
         frames_dir = insp_dir / "frames"
@@ -521,6 +774,8 @@ def _process_inspection(inspection_id: str) -> None:
                     message=f"Extracting frames from video {mf['original_filename']}...",
                 )
                 vid_frames = _extract_video_frames(src_path, frames_dir, mf["file_id"])
+                paired_id = mf.get("paired_gps_file_id")
+                paired_entry = tracks_by_file_id.get(paired_id) if paired_id else None
                 for f_idx, (f_path, t_s) in enumerate(vid_frames):
                     work_items.append({
                         "file_id": mf["file_id"],
@@ -528,6 +783,12 @@ def _process_inspection(inspection_id: str) -> None:
                         "t_s": t_s,
                         "frame_path": f_path,
                         "is_video": True,
+                        "gps_points": paired_entry["points"] if paired_entry else (
+                            fallback_points if len(tracks_by_file_id) <= 1 else []
+                        ),
+                        "gps_format": paired_entry["format"] if paired_entry else fallback_fmt,
+                        "video_start_utc": mf.get("video_start_utc"),
+                        "gps_offset_s": float(mf.get("gps_offset_s") or 0.0),
                     })
             else:
                 frame_copy = frames_dir / f"{mf['file_id']}_img{src_path.suffix.lower()}"
@@ -538,6 +799,10 @@ def _process_inspection(inspection_id: str) -> None:
                     "t_s": None,
                     "frame_path": frame_copy,
                     "is_video": False,
+                    "gps_points": fallback_points,
+                    "gps_format": fallback_fmt,
+                    "video_start_utc": None,
+                    "gps_offset_s": 0.0,
                 })
 
         total_frames = len(work_items)
@@ -572,21 +837,28 @@ def _process_inspection(inspection_id: str) -> None:
             captured_at: str | None = None
             gps_source = "none"
 
-            if item["is_video"] and gpx_points:
-                lat, lon, captured_at = _interpolate_gpx(gpx_points, t_s)
+            item_pts: list[GpsPoint] = item.get("gps_points") or []
+            item_fmt: str = item.get("gps_format") or "gpx"
+            if item["is_video"] and item_pts:
+                lat, lon, captured_at = _interpolate_gpx(
+                    item_pts,
+                    t_s,
+                    video_start_utc=item.get("video_start_utc"),
+                    gps_offset_s=item.get("gps_offset_s") or 0.0,
+                )
                 if lat is not None and lon is not None:
-                    gps_source = "gpx_interpolated"
+                    gps_source = "txt_interpolated" if item_fmt == "txt" else "gpx_interpolated"
             elif not item["is_video"]:
                 exif_coords = _extract_exif_gps(frame_path)
                 if exif_coords is not None:
                     lat, lon = exif_coords
                     gps_source = "exif_gps"
-                elif len(gpx_points) == 1:
-                    lat = round(gpx_points[0].lat, 7)
-                    lon = round(gpx_points[0].lon, 7)
-                    if gpx_points[0].timestamp:
-                        captured_at = gpx_points[0].timestamp.strftime("%Y-%m-%dT%H:%M:%SZ")
-                    gps_source = "gpx_point"
+                elif len(item_pts) == 1:
+                    lat = round(item_pts[0].lat, 7)
+                    lon = round(item_pts[0].lon, 7)
+                    if item_pts[0].timestamp:
+                        captured_at = item_pts[0].timestamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    gps_source = "txt_point" if item_fmt == "txt" else "gpx_point"
 
             if lat is None and lon is None and manual_lat is not None and manual_lon is not None:
                 lat = round(float(manual_lat), 7)
@@ -818,35 +1090,102 @@ def _process_inspection(inspection_id: str) -> None:
 
 @router.get("/corridors")
 def list_available_corridors():
-    """Return available corridors from active DB and roads_real.db for upload selection."""
+    """Return preset + DB road-survey areas with survey counts without modifying baseline data."""
     db = get_db()
     try:
-        rows = db.fetch_all("SELECT corridor_id, name FROM corridors ORDER BY corridor_id")
+        _ensure_inspection_tables(db)
+        rows = db.fetch_all("SELECT corridor_id, name, notes, data_source FROM corridors ORDER BY corridor_id")
+        insp_counts = db.fetch_all(
+            "SELECT COALESCE(corridor_id, 'UNASSIGNED') AS cid, COUNT(*) AS n FROM inspections GROUP BY corridor_id"
+        )
     finally:
         db.close()
 
-    seen = {r["corridor_id"]: r for r in rows}
+    count_map = {r["cid"]: r["n"] for r in insp_counts}
+    seen: dict[str, dict[str, Any]] = {}
+
+    for preset in PRESET_AREAS:
+        cid = preset["corridor_id"]
+        seen[cid] = {
+            **preset,
+            "survey_count": count_map.get(cid, 0) + (1 if cid == "RT_20261015_AM" else 0),
+        }
+
+    for r in rows:
+        cid = r["corridor_id"]
+        if cid in seen:
+            continue
+        seen[cid] = {
+            "corridor_id": cid,
+            "name": r["name"],
+            "notes": r.get("notes"),
+            "is_baseline": cid == "RT_20261015_AM",
+            "survey_count": count_map.get(cid, 0),
+        }
+
     if REAL_DB_PATH.exists():
         con = sqlite3.connect(str(REAL_DB_PATH))
         con.row_factory = sqlite3.Row
         try:
-            for r in con.execute("SELECT corridor_id, name FROM corridors").fetchall():
-                if r["corridor_id"] not in seen:
-                    seen[r["corridor_id"]] = dict(r)
+            for r in con.execute("SELECT corridor_id, name, notes FROM corridors").fetchall():
+                cid = r["corridor_id"]
+                if cid not in seen:
+                    seen[cid] = {
+                        "corridor_id": cid,
+                        "name": r["name"],
+                        "notes": r["notes"],
+                        "is_baseline": cid == "RT_20261015_AM",
+                        "survey_count": count_map.get(cid, 0),
+                    }
         finally:
             con.close()
+
     return {"items": list(seen.values())}
 
 
-@router.get("")
-def list_inspections():
-    """List created and completed inspections ordered newest first."""
+@router.post("/corridors", status_code=201)
+def create_area(payload: CreateAreaRequest):
+    """Create a new road-survey area/corridor cleanly without altering existing areas."""
+    raw_name = payload.name.strip()
+    if payload.corridor_id and payload.corridor_id.strip():
+        cid = re.sub(r"[^A-Za-z0-9_-]+", "_", payload.corridor_id.strip()).upper()
+    else:
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", raw_name).strip("_").upper()[:36]
+        cid = f"AREA_{slug or uuid.uuid4().hex[:6].upper()}"
+
+    p = _ph()
     db = get_db()
     try:
         _ensure_inspection_tables(db)
-        rows = db.fetch_all(
-            "SELECT * FROM inspections ORDER BY created_at DESC LIMIT 50"
+        existing = db.fetch_one(f"SELECT corridor_id, name, notes FROM corridors WHERE corridor_id = {p}", (cid,))
+        if existing:
+            return {**existing, "is_baseline": False, "survey_count": 0}
+        notes = (payload.notes or "").strip() or f"Road survey area: {raw_name}"
+        db.execute(
+            f"INSERT INTO corridors (corridor_id, name, notes, data_source) VALUES ({p}, {p}, {p}, 'real')",
+            (cid, raw_name, notes),
         )
+        return {"corridor_id": cid, "name": raw_name, "notes": notes, "is_baseline": False, "survey_count": 0}
+    finally:
+        db.close()
+
+
+@router.get("")
+def list_inspections(corridor_id: str | None = None):
+    """List surveys/inspections (optionally filtered by area/corridor), newest first."""
+    p = _ph()
+    db = get_db()
+    try:
+        _ensure_inspection_tables(db)
+        if corridor_id and corridor_id != "ALL":
+            rows = db.fetch_all(
+                f"SELECT * FROM inspections WHERE corridor_id = {p} ORDER BY created_at DESC LIMIT 100",
+                (corridor_id,),
+            )
+        else:
+            rows = db.fetch_all(
+                "SELECT * FROM inspections ORDER BY created_at DESC LIMIT 100"
+            )
         return {"items": rows}
     finally:
         db.close()
@@ -926,73 +1265,39 @@ async def upload_inspection_files(
         gpx_rel_path: str | None = insp.get("gpx_path")
         has_gpx = bool(insp.get("has_gpx"))
 
-        if gpx_file is not None:
-            kind, ext = _classify_upload(gpx_file.filename, gpx_file.content_type)
-            if kind != "gpx":
-                raise HTTPException(400, "gpx_file must have a .gpx extension.")
+        async def _ingest_gps_upload(uf: UploadFile, expected_ext: str | None = None) -> dict[str, Any]:
+            nonlocal gpx_rel_path, has_gpx
+            kind, ext = _classify_upload(uf.filename, uf.content_type)
+            if kind not in ("gpx", "txt_gps"):
+                raise HTTPException(400, "GPS file must have a .gpx or .txt extension.")
+            if expected_ext and ext != expected_ext:
+                raise HTTPException(400, f"File must have a {expected_ext} extension.")
+
             file_id = f"F-{uuid.uuid4().hex[:8].upper()}"
-            safe_name = f"{file_id}_{_safe_filename(gpx_file.filename, 'track.gpx')}"
+            safe_name = f"{file_id}_{_safe_filename(uf.filename, f'track{ext}')}"
             dest = gpx_dir / safe_name
-            size_bytes = await _stream_upload_to_disk(gpx_file, dest, MAX_GPX_BYTES)
+            size_bytes = await _stream_upload_to_disk(uf, dest, MAX_GPX_BYTES)
             try:
-                pts = parse_gpx(dest)
+                pts = parse_gps_file(dest)
                 if not pts:
-                    raise ValueError("GPX file contains 0 trackpoints.")
+                    raise ValueError("GPS file contains 0 valid coordinates.")
             except Exception as exc:
                 dest.unlink(missing_ok=True)
-                raise HTTPException(400, f"Invalid GPX track file: {exc}")
-
-            gpx_rel_path = _to_storage_ref(dest)
-            has_gpx = True
-            now = _now_iso()
-            db.execute(
-                f"""INSERT INTO inspection_files (
-                    file_id, inspection_id, original_filename, safe_filename,
-                    file_kind, content_type, size_bytes, storage_path, created_at
-                ) VALUES ({', '.join([p] * 9)})""",
-                (
-                    file_id,
-                    inspection_id,
-                    gpx_file.filename or safe_name,
-                    safe_name,
-                    "gpx",
-                    gpx_file.content_type,
-                    size_bytes,
-                    gpx_rel_path,
-                    now,
-                ),
-            )
-            uploaded_records.append({
-                "file_id": file_id,
-                "original_filename": gpx_file.filename or safe_name,
-                "file_kind": "gpx",
-                "size_bytes": size_bytes,
-                "url": None,
-            })
-
-        for uf in files:
-            kind, ext = _classify_upload(uf.filename, uf.content_type)
-            file_id = f"F-{uuid.uuid4().hex[:8].upper()}"
-            safe_name = f"{file_id}_{_safe_filename(uf.filename, f'file{ext}')}"
-            if kind == "gpx":
-                dest = gpx_dir / safe_name
-                size_bytes = await _stream_upload_to_disk(uf, dest, MAX_GPX_BYTES)
-                try:
-                    pts = parse_gpx(dest)
-                    if not pts:
-                        raise ValueError("GPX file contains 0 trackpoints.")
-                except Exception as exc:
-                    dest.unlink(missing_ok=True)
-                    raise HTTPException(400, f"Invalid GPX track file: {exc}")
-                gpx_rel_path = _to_storage_ref(dest)
-                has_gpx = True
-            else:
-                max_sz = MAX_VIDEO_BYTES if kind == "video" else MAX_IMAGE_BYTES
-                dest = uploads_dir / safe_name
-                size_bytes = await _stream_upload_to_disk(uf, dest, max_sz)
+                raise HTTPException(400, f"Invalid GPS track file: {exc}")
 
             rel_path = _to_storage_ref(dest)
+            gpx_rel_path = gpx_rel_path or rel_path
+            has_gpx = True
             now = _now_iso()
+            fmt = "txt" if ext == ".txt" else "gpx"
+            track_payload = _serialize_gps_track(
+                file_id=file_id,
+                inspection_id=inspection_id,
+                original_filename=uf.filename or safe_name,
+                file_format=fmt,
+                points=pts,
+            )
+
             db.execute(
                 f"""INSERT INTO inspection_files (
                     file_id, inspection_id, original_filename, safe_filename,
@@ -1010,13 +1315,89 @@ async def upload_inspection_files(
                     now,
                 ),
             )
+            db.execute(
+                f"""INSERT INTO inspection_gps_tracks (
+                    track_id, inspection_id, file_id, original_filename, file_format,
+                    point_count, distance_km, start_time, end_time, bounds_json,
+                    track_geojson, points_json, created_at
+                ) VALUES ({', '.join([p] * 13)})""",
+                (
+                    track_payload["track_id"],
+                    inspection_id,
+                    file_id,
+                    uf.filename or safe_name,
+                    fmt,
+                    track_payload["point_count"],
+                    track_payload["distance_km"],
+                    track_payload["start_time"],
+                    track_payload["end_time"],
+                    json.dumps(track_payload["bounds"]),
+                    json.dumps(track_payload["geojson"]),
+                    json.dumps(track_payload["points"]),
+                    now,
+                ),
+            )
+            return {
+                "file_id": file_id,
+                "original_filename": uf.filename or safe_name,
+                "file_kind": kind,
+                "size_bytes": size_bytes,
+                "url": None,
+                "track": {
+                    "track_id": track_payload["track_id"],
+                    "point_count": track_payload["point_count"],
+                    "distance_km": track_payload["distance_km"],
+                    "start_time": track_payload["start_time"],
+                    "end_time": track_payload["end_time"],
+                },
+            }
+
+        if gpx_file is not None:
+            uploaded_records.append(await _ingest_gps_upload(gpx_file))
+
+        for uf in files:
+            kind, ext = _classify_upload(uf.filename, uf.content_type)
+            if kind in ("gpx", "txt_gps"):
+                uploaded_records.append(await _ingest_gps_upload(uf))
+                continue
+
+            file_id = f"F-{uuid.uuid4().hex[:8].upper()}"
+            safe_name = f"{file_id}_{_safe_filename(uf.filename, f'file{ext}')}"
+            max_sz = MAX_VIDEO_BYTES if kind == "video" else MAX_IMAGE_BYTES
+            dest = uploads_dir / safe_name
+            size_bytes = await _stream_upload_to_disk(uf, dest, max_sz)
+            duration_s = _probe_video_duration_s(dest) if kind == "video" else None
+
+            rel_path = _to_storage_ref(dest)
+            now = _now_iso()
+            db.execute(
+                f"""INSERT INTO inspection_files (
+                    file_id, inspection_id, original_filename, safe_filename,
+                    file_kind, content_type, size_bytes, storage_path, video_duration_s, created_at
+                ) VALUES ({', '.join([p] * 10)})""",
+                (
+                    file_id,
+                    inspection_id,
+                    uf.filename or safe_name,
+                    safe_name,
+                    kind,
+                    uf.content_type,
+                    size_bytes,
+                    rel_path,
+                    duration_s,
+                    now,
+                ),
+            )
             uploaded_records.append({
                 "file_id": file_id,
                 "original_filename": uf.filename or safe_name,
                 "file_kind": kind,
                 "size_bytes": size_bytes,
+                "video_duration_s": duration_s,
                 "url": _media_url(rel_path) if kind == "image" else None,
             })
+
+        _auto_pair_videos_and_gps(db, inspection_id)
 
         count_row = db.fetch_one(
             f"SELECT COUNT(*) AS n FROM inspection_files WHERE inspection_id = {p} AND file_kind IN ('image', 'video')",
@@ -1070,15 +1451,24 @@ def delete_inspection_file(inspection_id: str, file_id: str):
             pass
 
         db.execute(f"DELETE FROM inspection_files WHERE file_id = {p}", (file_id,))
+        db.execute(f"DELETE FROM inspection_gps_tracks WHERE file_id = {p}", (file_id,))
+        db.execute(
+            f"UPDATE inspection_files SET paired_gps_file_id = NULL WHERE inspection_id = {p} AND paired_gps_file_id = {p}",
+            (inspection_id, file_id),
+        )
         count_row = db.fetch_one(
             f"SELECT COUNT(*) AS n FROM inspection_files WHERE inspection_id = {p} AND file_kind IN ('image', 'video')",
             (inspection_id,),
         )
         total_media = count_row["n"] if count_row else 0
-        if f_row["file_kind"] == "gpx":
+        if f_row["file_kind"] in ("gpx", "txt_gps"):
+            rem_gps = db.fetch_one(
+                f"SELECT storage_path FROM inspection_files WHERE inspection_id = {p} AND file_kind IN ('gpx', 'txt_gps') ORDER BY created_at LIMIT 1",
+                (inspection_id,),
+            )
             db.execute(
-                f"UPDATE inspections SET total_files = {p}, has_gpx = 0, gpx_path = NULL, updated_at = {p} WHERE inspection_id = {p}",
-                (total_media, _now_iso(), inspection_id),
+                f"UPDATE inspections SET total_files = {p}, has_gpx = {p}, gpx_path = {p}, updated_at = {p} WHERE inspection_id = {p}",
+                (total_media, 1 if rem_gps else 0, rem_gps["storage_path"] if rem_gps else None, _now_iso(), inspection_id),
             )
         else:
             db.execute(
@@ -1086,6 +1476,146 @@ def delete_inspection_file(inspection_id: str, file_id: str):
                 (total_media, _now_iso(), inspection_id),
             )
         return {"deleted": file_id, "total_files": total_media}
+    finally:
+        db.close()
+
+
+@router.put("/{inspection_id}/pairings")
+def update_video_gps_pairings(inspection_id: str, payload: UpdatePairingsRequest):
+    """Associate each video with a GPS track file and configure timestamp synchronization."""
+    p = _ph()
+    db = get_db()
+    try:
+        _ensure_inspection_tables(db)
+        insp = db.fetch_one(
+            f"SELECT * FROM inspections WHERE inspection_id = {p}", (inspection_id,)
+        )
+        if not insp:
+            raise HTTPException(404, f"Inspection '{inspection_id}' not found.")
+        if insp["status"] in ("queued", "processing"):
+            raise HTTPException(409, "Cannot edit pairings while inspection is processing.")
+
+        valid_gps_ids = {
+            r["file_id"]
+            for r in db.fetch_all(
+                f"SELECT file_id FROM inspection_files WHERE inspection_id = {p} AND file_kind IN ('gpx', 'txt_gps')",
+                (inspection_id,),
+            )
+        }
+        for item in payload.pairings:
+            if item.paired_gps_file_id and item.paired_gps_file_id not in valid_gps_ids:
+                raise HTTPException(
+                    400,
+                    f"GPS track file '{item.paired_gps_file_id}' does not belong to inspection '{inspection_id}'.",
+                )
+            db.execute(
+                f"""UPDATE inspection_files
+                    SET paired_gps_file_id = {p}, gps_offset_s = {p}, video_start_utc = {p}
+                    WHERE inspection_id = {p} AND file_id = {p}""",
+                (
+                    item.paired_gps_file_id,
+                    float(item.gps_offset_s or 0.0),
+                    (item.video_start_utc or "").strip() or None,
+                    inspection_id,
+                    item.file_id,
+                ),
+            )
+        return get_inspection_preview(inspection_id)
+    finally:
+        db.close()
+
+
+@router.get("/{inspection_id}/preview")
+def get_inspection_preview(inspection_id: str):
+    """Return uploaded media files, parsed GPS tracks, pairings, and route preview BEFORE processing."""
+    p = _ph()
+    db = get_db()
+    try:
+        _ensure_inspection_tables(db)
+        insp = db.fetch_one(
+            f"SELECT * FROM inspections WHERE inspection_id = {p}", (inspection_id,)
+        )
+        if not insp:
+            raise HTTPException(404, f"Inspection '{inspection_id}' not found.")
+
+        files = db.fetch_all(
+            f"SELECT * FROM inspection_files WHERE inspection_id = {p} ORDER BY created_at",
+            (inspection_id,),
+        )
+        tracks_raw = db.fetch_all(
+            f"SELECT * FROM inspection_gps_tracks WHERE inspection_id = {p} ORDER BY created_at",
+            (inspection_id,),
+        )
+
+        tracks = []
+        track_by_file = {}
+        min_lats, max_lats, min_lons, max_lons = [], [], [], []
+        for tr in tracks_raw:
+            b = json.loads(tr["bounds_json"]) if tr.get("bounds_json") else None
+            if b:
+                min_lats.append(b["min_lat"])
+                max_lats.append(b["max_lat"])
+                min_lons.append(b["min_lon"])
+                max_lons.append(b["max_lon"])
+            item = {
+                "track_id": tr["track_id"],
+                "file_id": tr["file_id"],
+                "original_filename": tr["original_filename"],
+                "file_format": tr["file_format"],
+                "point_count": tr["point_count"],
+                "distance_km": tr["distance_km"],
+                "start_time": tr["start_time"],
+                "end_time": tr["end_time"],
+                "bounds": b,
+                "geojson": json.loads(tr["track_geojson"]),
+            }
+            tracks.append(item)
+            track_by_file[tr["file_id"]] = item
+
+        media = []
+        for f in files:
+            if f["file_kind"] not in ("image", "video"):
+                continue
+            paired_track = track_by_file.get(f.get("paired_gps_file_id"))
+            sync_status = "unpaired"
+            if f["file_kind"] == "video" and paired_track:
+                sync_status = (
+                    "timestamp_synced"
+                    if paired_track.get("start_time")
+                    else "coords_only_no_timestamps"
+                )
+            elif f["file_kind"] == "image":
+                sync_status = "image_exif_or_manual"
+            media.append({
+                "file_id": f["file_id"],
+                "original_filename": f["original_filename"],
+                "file_kind": f["file_kind"],
+                "size_bytes": f["size_bytes"],
+                "video_duration_s": f.get("video_duration_s"),
+                "paired_gps_file_id": f.get("paired_gps_file_id"),
+                "gps_offset_s": float(f.get("gps_offset_s") or 0.0),
+                "video_start_utc": f.get("video_start_utc"),
+                "sync_status": sync_status,
+                "url": _media_url(f["storage_path"]) if f["file_kind"] == "image" else None,
+            })
+
+        combined_bounds = (
+            {
+                "min_lat": min(min_lats),
+                "max_lat": max(max_lats),
+                "min_lon": min(min_lons),
+                "max_lon": max(max_lons),
+            }
+            if min_lats
+            else None
+        )
+
+        return {
+            "inspection": {**insp, "has_gpx": bool(insp["has_gpx"])},
+            "media_files": media,
+            "gps_tracks": tracks,
+            "bounds": combined_bounds,
+        }
     finally:
         db.close()
 
@@ -1276,6 +1806,26 @@ def inspection_results(inspection_id: str):
             for cname, cnt in cls_counts.most_common()
         ]
 
+        tracks_raw = db.fetch_all(
+            f"SELECT * FROM inspection_gps_tracks WHERE inspection_id = {p} ORDER BY created_at",
+            (inspection_id,),
+        )
+        routes = [
+            {
+                "track_id": tr["track_id"],
+                "file_id": tr["file_id"],
+                "original_filename": tr["original_filename"],
+                "file_format": tr["file_format"],
+                "point_count": tr["point_count"],
+                "distance_km": tr["distance_km"],
+                "start_time": tr["start_time"],
+                "end_time": tr["end_time"],
+                "bounds": json.loads(tr["bounds_json"]) if tr.get("bounds_json") else None,
+                "geojson": json.loads(tr["track_geojson"]),
+            }
+            for tr in tracks_raw
+        ]
+
         return {
             "inspection": {
                 **insp,
@@ -1308,10 +1858,15 @@ def inspection_results(inspection_id: str):
                     "original_filename": f["original_filename"],
                     "file_kind": f["file_kind"],
                     "size_bytes": f["size_bytes"],
+                    "paired_gps_file_id": f.get("paired_gps_file_id"),
+                    "gps_offset_s": float(f.get("gps_offset_s") or 0.0),
+                    "video_start_utc": f.get("video_start_utc"),
+                    "video_duration_s": f.get("video_duration_s"),
                     "url": _media_url(f["storage_path"]) if f["file_kind"] == "image" else None,
                 }
                 for f in files
             ],
+            "routes": routes,
             "frames": frames,
             "detections": detections,
         }

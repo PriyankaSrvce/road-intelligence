@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data"
@@ -207,7 +207,13 @@ def field_detections(
             if image_path
             else None
         )
+        item["annotated_url"] = (
+            "/api/field/annotated-image?detection_id=" + quote(item["detection_id"], safe="")
+            if image_path
+            else None
+        )
         item["segment_id"] = seg_lookup.get(image_path)
+        item["gps_tagged"] = item.get("lat") is not None and item.get("lon") is not None
         enriched.append(item)
 
     if class_name and class_name.lower() != "all":
@@ -410,7 +416,8 @@ def field_summary():
         ]
 
         seg_rows = con.execute(
-            """SELECT r.segment_id, r.corridor_id, r.road_type, r.length_m, r.geom_wkt,
+            """SELECT r.segment_id, r.corridor_id, r.osm_way_id, r.road_name,
+                      r.road_type, r.length_m, r.geom_wkt,
                       c.score, c.band, c.n_defects, c.defect_density
                FROM road_segments r
                LEFT JOIN condition_history c ON r.segment_id = c.segment_id
@@ -430,6 +437,8 @@ def field_summary():
             seg_item = {
                 "segment_id": r["segment_id"],
                 "corridor_id": r["corridor_id"],
+                "osm_way_id": r["osm_way_id"],
+                "road_name": r["road_name"],
                 "road_type": r["road_type"],
                 "length_m": length_m,
                 "start_km": start_km,
@@ -580,3 +589,355 @@ def field_image(path: str = Query(...)):
         raise HTTPException(404, "Image not found")
 
     return FileResponse(candidate)
+
+
+@router.get("/annotated-image")
+def field_annotated_image(detection_id: str = Query(...)):
+    """Render and serve the road frame with the YOLO bounding box annotated."""
+    import cv2
+
+    rows = read_csv(DETECTIONS_CSV)
+    target = None
+    for idx, row in enumerate(rows, start=1):
+        did = f"DET-{idx:04d}"
+        if did == detection_id:
+            target = dict(row)
+            target["detection_id"] = did
+            break
+
+    if target is None:
+        raise HTTPException(404, f"Detection '{detection_id}' not found")
+
+    rel_path = target.get("path", "")
+    candidate = (ROOT / rel_path).resolve()
+    try:
+        candidate.relative_to(ROOT.resolve())
+    except ValueError:
+        raise HTTPException(403, "Access outside project directory denied")
+
+    if not candidate.is_file():
+        raise HTTPException(404, "Image not found")
+
+    img = cv2.imread(str(candidate))
+    if img is None:
+        raise HTTPException(500, "Could not decode source image")
+
+    color_bgr = {
+        "longitudinal_crack": (235, 99, 37),
+        "transverse_crack": (6, 119, 217),
+        "alligator_crack": (178, 145, 8),
+        "pothole": (38, 38, 220),
+    }.get((target.get("class_name") or "").lower(), (37, 99, 235))
+
+    x1 = number(target.get("x1"))
+    y1 = number(target.get("y1"))
+    x2 = number(target.get("x2"))
+    y2 = number(target.get("y2"))
+    conf = number(target.get("conf"))
+    if None not in (x1, y1, x2, y2):
+        ix1, iy1, ix2, iy2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
+        cv2.rectangle(img, (ix1, iy1), (ix2, iy2), color_bgr, 3)
+        conf_str = f" {conf * 100:.1f}%" if conf is not None else ""
+        label = f"{target.get('detection_id')} {target.get('class_name')}{conf_str}"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+        top = max(0, iy1 - th - 10)
+        cv2.rectangle(img, (ix1, top), (ix1 + tw + 10, max(top + th + 8, iy1)), color_bgr, -1)
+        cv2.putText(
+            img,
+            label,
+            (ix1 + 5, max(th + 3, iy1 - 4)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    if not ok:
+        raise HTTPException(500, "Failed to encode annotated image")
+    return Response(content=buf.tobytes(), media_type="image/jpeg")
+
+
+@router.get("/segments/{segment_id}")
+def field_segment_detail(segment_id: str):
+    """Return full geospatial, condition, matching detection, and triage details for a segment."""
+    if not REAL_DB_PATH.exists():
+        raise HTTPException(404, "Real survey database (data/roads_real.db) not found")
+
+    from src.prediction.maintenance import generate_maintenance_recommendation
+
+    con = sqlite3.connect(str(REAL_DB_PATH))
+    con.row_factory = sqlite3.Row
+    try:
+        row = con.execute(
+            """SELECT r.segment_id, r.corridor_id, r.osm_way_id, r.road_name,
+                      r.road_type, r.length_m, r.geom_wkt,
+                      c.score, c.band, c.n_defects, c.defect_density, c.survey_date
+               FROM road_segments r
+               LEFT JOIN condition_history c ON r.segment_id = c.segment_id
+               WHERE r.segment_id = ?""",
+            (segment_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, f"Segment '{segment_id}' not found")
+    finally:
+        con.close()
+
+    rows = read_csv(DETECTIONS_CSV)
+    seg_lookup = _build_frame_segment_lookup()
+    matching = []
+    class_counts: Counter[str] = Counter()
+    for idx, r in enumerate(rows, start=1):
+        img_path = r.get("path", "")
+        if seg_lookup.get(img_path) != segment_id:
+            continue
+        cname = r.get("class_name") or "unknown"
+        class_counts[cname] += 1
+        matching.append({
+            "detection_id": f"DET-{idx:04d}",
+            "class_name": cname,
+            "conf": number(r.get("conf")),
+            "lat": number(r.get("lat")),
+            "lon": number(r.get("lon")),
+            "t_s": number(r.get("t_s")),
+            "utc_time": r.get("utc_time"),
+            "image_url": "/api/field/image?path=" + quote(img_path, safe="") if img_path else None,
+        })
+
+    primary_class = class_counts.most_common(1)[0][0] if class_counts else "longitudinal_crack"
+    maintenance = generate_maintenance_recommendation(
+        class_name=primary_class,
+        segment_id=row["segment_id"],
+        segment_band=row["band"],
+        segment_score=row["score"],
+        segment_n_defects=row["n_defects"] or len(matching),
+        nearby_defects_count=len(matching),
+        gps_tagged=True,
+    )
+
+    return {
+        "segment_id": row["segment_id"],
+        "corridor_id": row["corridor_id"],
+        "osm_way_id": row["osm_way_id"],
+        "road_name": row["road_name"],
+        "road_type": row["road_type"],
+        "length_m": row["length_m"],
+        "score": row["score"],
+        "band": row["band"],
+        "n_defects": row["n_defects"] or len(matching),
+        "defect_density": row["defect_density"] or 0.0,
+        "survey_date": row["survey_date"],
+        "coordinates": _parse_wkt_linestring(row["geom_wkt"]),
+        "class_breakdown": dict(class_counts),
+        "detections": matching,
+        "maintenance": maintenance,
+    }
+
+
+@router.get("/gis-scope")
+def field_gis_scope(
+    corridor_id: str = Query("ALL"),
+    inspection_id: str = Query("ALL"),
+):
+    """Unified multi-area & multi-survey GIS payload preserving baseline RT_20261015_AM data."""
+    from src.api.inspections import (
+        _ensure_inspection_tables,
+        _media_url,
+        list_available_corridors,
+    )
+    from src.db.db import get_db
+
+    areas = list_available_corridors()["items"]
+    include_baseline = corridor_id in ("ALL", "RT_20261015_AM") and inspection_id in (
+        "ALL",
+        "BASELINE_JNANABHARATHI",
+    )
+
+    surveys: list[dict] = []
+    if corridor_id in ("ALL", "RT_20261015_AM"):
+        surveys.append({
+            "inspection_id": "BASELINE_JNANABHARATHI",
+            "name": "Jnanabharathi Baseline Survey (15 Oct 2026)",
+            "corridor_id": "RT_20261015_AM",
+            "inspection_date": "2026-10-15",
+            "status": "completed",
+            "total_detections": 348,
+            "is_baseline": True,
+        })
+
+    db = get_db()
+    try:
+        _ensure_inspection_tables(db)
+        all_inspections = db.fetch_all(
+            "SELECT inspection_id, name, corridor_id, inspection_date, status, total_detections, geotagged_detections FROM inspections ORDER BY created_at DESC"
+        )
+        for insp in all_inspections:
+            if corridor_id != "ALL" and insp.get("corridor_id") != corridor_id:
+                continue
+            surveys.append({**insp, "is_baseline": False})
+
+        routes: list[dict] = []
+        detections: list[dict] = []
+        playback_track: list[dict] = []
+
+        if include_baseline:
+            gpx = _parse_gpx()
+            routes.append({
+                "track_id": "BASELINE_GPX",
+                "inspection_id": "BASELINE_JNANABHARATHI",
+                "corridor_id": "RT_20261015_AM",
+                "label": "Morning Drive — Jnana Ganga Nagar to RVCE",
+                "distance_km": gpx["distance_km"],
+                "point_count": len(gpx["coordinates"]),
+                "geojson": {
+                    "type": "Feature",
+                    "properties": {
+                        "name": "Morning Drive — Jnana Ganga Nagar to RVCE",
+                        "corridor_id": "RT_20261015_AM",
+                        "inspection_id": "BASELINE_JNANABHARATHI",
+                    },
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": gpx["coordinates"],
+                    },
+                },
+            })
+            for idx, c in enumerate(gpx["coordinates"]):
+                playback_track.append({
+                    "lon": c[0],
+                    "lat": c[1],
+                    "ts": gpx["timestamps"][idx] if idx < len(gpx["timestamps"]) else None,
+                })
+
+            seg_lookup = _build_frame_segment_lookup()
+            for idx, row in enumerate(read_csv(DETECTIONS_CSV), start=1):
+                item = dict(row)
+                did = f"DET-{idx:04d}"
+                item["detection_id"] = did
+                item["corridor_id"] = "RT_20261015_AM"
+                item["inspection_id"] = "BASELINE_JNANABHARATHI"
+                for k in ("t_s", "lat", "lon", "speed_kmh", "conf", "x1", "y1", "x2", "y2", "area_ratio"):
+                    item[k] = number(item.get(k))
+                img_path = item.get("path", "")
+                item["image_url"] = "/api/field/image?path=" + quote(img_path, safe="") if img_path else None
+                item["annotated_url"] = "/api/field/annotated-image?detection_id=" + quote(did, safe="") if img_path else None
+                item["segment_id"] = seg_lookup.get(img_path)
+                item["gps_tagged"] = item.get("lat") is not None and item.get("lon") is not None
+                detections.append(item)
+
+        # Uploaded inspection routes and detections filtered by area & survey
+        tracks_raw = db.fetch_all(
+            """SELECT t.*, i.corridor_id, i.name AS inspection_name
+               FROM inspection_gps_tracks t
+               JOIN inspections i ON t.inspection_id = i.inspection_id
+               ORDER BY t.created_at"""
+        )
+        for tr in tracks_raw:
+            if corridor_id != "ALL" and tr.get("corridor_id") != corridor_id:
+                continue
+            if inspection_id != "ALL" and tr.get("inspection_id") != inspection_id:
+                continue
+            routes.append({
+                "track_id": tr["track_id"],
+                "inspection_id": tr["inspection_id"],
+                "corridor_id": tr.get("corridor_id"),
+                "label": f"{tr['inspection_name']} ({tr['original_filename']})",
+                "distance_km": tr["distance_km"],
+                "point_count": tr["point_count"],
+                "geojson": json.loads(tr["track_geojson"]),
+            })
+            if not include_baseline:
+                for pt in json.loads(tr["points_json"]):
+                    playback_track.append({"lon": pt["lon"], "lat": pt["lat"], "ts": pt.get("ts")})
+
+        dets_raw = db.fetch_all(
+            """SELECT d.detection_id, d.inspection_id, d.frame_id, d.class_id,
+                      d.class_code, d.class_name, d.confidence,
+                      d.x_min, d.y_min, d.x_max, d.y_max, d.area_ratio,
+                      d.model_version, d.gps_tagged, d.lat, d.lon, d.segment_id,
+                      f.original_path, f.annotated_path, f.image_width, f.image_height,
+                      f.captured_at, f.t_s, f.gps_source, i.name AS inspection_name, i.corridor_id
+               FROM inspection_detections d
+               JOIN inspection_frames f ON d.frame_id = f.frame_id
+               JOIN inspections i ON d.inspection_id = i.inspection_id
+               ORDER BY i.created_at DESC, d.confidence DESC"""
+        )
+        for d in dets_raw:
+            if corridor_id != "ALL" and d.get("corridor_id") != corridor_id:
+                continue
+            if inspection_id != "ALL" and d.get("inspection_id") != inspection_id:
+                continue
+            orig_ref = d.get("original_path") or ""
+            ann_ref = d.get("annotated_path") or ""
+            detections.append({
+                "detection_id": d["detection_id"],
+                "path": d["frame_id"],
+                "clip_file": d["inspection_name"],
+                "corridor_id": d.get("corridor_id"),
+                "inspection_id": d["inspection_id"],
+                "t_s": d.get("t_s"),
+                "utc_time": d.get("captured_at") or "",
+                "lat": d.get("lat"),
+                "lon": d.get("lon"),
+                "speed_kmh": None,
+                "class_id": str(d["class_id"]),
+                "class_name": d["class_name"],
+                "conf": d["confidence"],
+                "x1": d["x_min"],
+                "y1": d["y_min"],
+                "x2": d["x_max"],
+                "y2": d["y_max"],
+                "area_ratio": d["area_ratio"],
+                "gps_quality": d.get("gps_source") if d["gps_tagged"] else "not_geotagged",
+                "data_source": "real",
+                "image_url": _media_url(orig_ref),
+                "annotated_url": _media_url(ann_ref),
+                "image_width": d.get("image_width"),
+                "image_height": d.get("image_height"),
+                "gps_tagged": bool(d["gps_tagged"]),
+                "gps_source": d.get("gps_source"),
+                "segment_id": d.get("segment_id"),
+            })
+    finally:
+        db.close()
+
+    # Compute overall bounds from routes + geotagged detections
+    lats: list[float] = []
+    lons: list[float] = []
+    for rt in routes:
+        geom = rt["geojson"].get("geometry", {})
+        if geom.get("type") == "LineString":
+            for c in geom.get("coordinates", []):
+                lons.append(c[0])
+                lats.append(c[1])
+        elif geom.get("type") == "Point" and len(geom.get("coordinates", [])) == 2:
+            lons.append(geom["coordinates"][0])
+            lats.append(geom["coordinates"][1])
+    for d in detections:
+        if d.get("lat") is not None and d.get("lon") is not None:
+            lats.append(d["lat"])
+            lons.append(d["lon"])
+
+    bounds = (
+        {
+            "min_lat": min(lats),
+            "max_lat": max(lats),
+            "min_lon": min(lons),
+            "max_lon": max(lons),
+        }
+        if lats
+        else None
+    )
+
+    return {
+        "corridor_id": corridor_id,
+        "inspection_id": inspection_id,
+        "include_baseline_segments": include_baseline,
+        "areas": areas,
+        "surveys": surveys,
+        "routes": routes,
+        "detections": detections,
+        "playback_track": playback_track,
+        "bounds": bounds,
+    }

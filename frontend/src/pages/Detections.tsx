@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
+  Box,
   CheckCircle2,
   Compass,
   Contrast,
@@ -35,6 +36,7 @@ interface DetectionsProps {
   selectedDetectionId: string | null
   onSelectDetectionId: (id: string) => void
   onOpenInMap: (id: string) => void
+  onOpenInPotholeIntelligence?: (id: string) => void
   triageMap: Record<string, TriageDecision>
   onSetTriage: (id: string, decision: TriageDecision) => void
   inspectionScope?: {
@@ -53,6 +55,7 @@ export default function Detections({
   selectedDetectionId,
   onSelectDetectionId,
   onOpenInMap,
+  onOpenInPotholeIntelligence,
   triageMap,
   onSetTriage,
   inspectionScope,
@@ -685,6 +688,16 @@ export default function Detections({
 
                 {/* Action Triage Footer */}
                 <div className="p-4 border-t border-[#E2E8F0] bg-white flex flex-col gap-2">
+                  {onOpenInPotholeIntelligence && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenInPotholeIntelligence(activeDetection.detection_id)}
+                      className="w-full py-2 px-3 rounded-md text-xs font-semibold flex items-center justify-center gap-2 transition-colors bg-[#0891B2] hover:bg-[#0E7490] text-white"
+                    >
+                      <Box className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Open in Pothole Intelligence (3D)</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onSetTriage(activeDetection.detection_id, 'work_order')}

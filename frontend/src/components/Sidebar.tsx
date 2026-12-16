@@ -1,4 +1,5 @@
 import {
+  Box,
   LayoutDashboard,
   Map as MapIcon,
   ScanSearch,
@@ -27,6 +28,7 @@ const NAV_ITEMS: Array<{ key: PageKey; label: string; icon: typeof LayoutDashboa
   { key: 'Overview', label: 'Overview', icon: LayoutDashboard },
   { key: 'Road Inspection', label: 'Road Inspection', icon: UploadCloud },
   { key: 'Geospatial Map', label: 'Geospatial Map', icon: MapIcon },
+  { key: 'Pothole Intelligence', label: 'Pothole Intelligence', icon: Box },
   { key: 'Detection Explorer', label: 'Detection Explorer', icon: ScanSearch },
   { key: 'Surveys', label: 'Surveys', icon: ClipboardCheck },
   { key: 'Analytics', label: 'Analytics', icon: BarChart3 },

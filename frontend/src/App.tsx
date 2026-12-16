@@ -5,6 +5,7 @@ import CommandPalette from './components/CommandPalette'
 import Overview from './pages/Overview'
 import RoadInspection from './pages/RoadInspection'
 import MapView from './pages/MapView'
+import PotholeIntelligence from './pages/PotholeIntelligence'
 import Detections from './pages/Detections'
 import Surveys from './pages/Surveys'
 import Analytics from './pages/Analytics'
@@ -20,11 +21,13 @@ import {
   useFieldSurveys,
 } from './hooks/useApi'
 import type {
+  CorridorOption,
   FieldDetection,
   InspectionResultsResponse,
   PageKey,
   TriageDecision,
 } from './types'
+import { getInspectionCorridors } from './services/api'
 
 const TRIAGE_STORAGE_KEY = 'urbanroadai_triage_v1'
 
@@ -32,6 +35,7 @@ const PAGE_TO_PATH: Record<PageKey, string> = {
   Overview: '/',
   'Road Inspection': '/inspection',
   'Geospatial Map': '/map',
+  'Pothole Intelligence': '/pothole-intelligence',
   'Detection Explorer': '/detections',
   Surveys: '/surveys',
   Analytics: '/analytics',
@@ -85,6 +89,9 @@ export default function App() {
   const [mobileOpen, setMobileOpen] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const [selectedDetectionId, setSelectedDetectionId] = useState<string | null>(null)
+  const [selectedAreaId, setSelectedAreaId] = useState<string>('ALL')
+  const [selectedSurveyId, setSelectedSurveyId] = useState<string>('ALL')
+  const [areas, setAreas] = useState<CorridorOption[]>([])
   const [activeInspection, setActiveInspection] =
     useState<InspectionResultsResponse | null>(null)
   const [triageMap, setTriageMap] = useState<Record<string, TriageDecision>>(() => {
@@ -125,6 +132,12 @@ export default function App() {
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  useEffect(() => {
+    getInspectionCorridors()
+      .then((res) => setAreas(res.items))
+      .catch(() => {})
   }, [])
 
   // Update browser <title> on navigation for accessibility (WCAG 2.4.2)
@@ -176,6 +189,8 @@ export default function App() {
     targetPage: 'Geospatial Map' | 'Detection Explorer'
   ) => {
     setActiveInspection(res)
+    setSelectedAreaId(res.inspection.corridor_id || 'ALL')
+    setSelectedSurveyId(res.inspection.inspection_id)
     const firstDet = res.detections[0]?.detection_id ?? null
     setSelectedDetectionId(firstDet)
     setPage(targetPage)
@@ -188,6 +203,9 @@ export default function App() {
     surveysState.refresh()
     routeState.refresh()
     evalState.refresh()
+    getInspectionCorridors()
+      .then((res) => setAreas(res.items))
+      .catch(() => {})
   }
 
   const displayedDetections = inspectionDetections ?? corridorDetections
@@ -218,6 +236,12 @@ export default function App() {
           page={page}
           online={online}
           summary={summaryState.data}
+          areas={areas}
+          selectedAreaId={selectedAreaId}
+          onChangeAreaId={(area) => {
+            setSelectedAreaId(area)
+            setSelectedSurveyId('ALL')
+          }}
           onOpenSearch={() => setSearchOpen(true)}
           onOpenMobileMenu={() => setMobileOpen(true)}
           onNavigate={setPage}
@@ -241,6 +265,13 @@ export default function App() {
             <RoadInspection
               onOpenInMap={(res) => handleOpenInspectionIn(res, 'Geospatial Map')}
               onOpenInExplorer={(res) => handleOpenInspectionIn(res, 'Detection Explorer')}
+              onOpenInPotholeIntelligence={(detId, res) => {
+                setActiveInspection(res)
+                setSelectedAreaId(res.inspection.corridor_id || 'ALL')
+                setSelectedSurveyId(res.inspection.inspection_id)
+                setSelectedDetectionId(detId)
+                setPage('Pothole Intelligence')
+              }}
               onInspectionCompleted={handleRefreshAll}
             />
           )}
@@ -253,9 +284,28 @@ export default function App() {
               selectedDetectionId={selectedDetectionId}
               onSelectDetectionId={setSelectedDetectionId}
               onOpenInExplorer={(id) => handleSelectDetectionAndNavigate(id, 'Detection Explorer')}
+              onOpenInPotholeIntelligence={(id) =>
+                handleSelectDetectionAndNavigate(id, 'Pothole Intelligence')
+              }
               onFlagWorkOrder={handleFlagWorkOrder}
               flaggedIds={flaggedIds}
+              selectedAreaId={selectedAreaId}
+              selectedSurveyId={selectedSurveyId}
+              onChangeAreaId={setSelectedAreaId}
+              onChangeSurveyId={setSelectedSurveyId}
               inspectionScope={inspectionScope}
+            />
+          )}
+
+          {page === 'Pothole Intelligence' && (
+            <PotholeIntelligence
+              selectedDetectionId={selectedDetectionId}
+              onSelectDetectionId={setSelectedDetectionId}
+              onOpenInMap={(id) => handleSelectDetectionAndNavigate(id, 'Geospatial Map')}
+              selectedAreaId={selectedAreaId}
+              selectedSurveyId={selectedSurveyId}
+              onChangeAreaId={setSelectedAreaId}
+              onChangeSurveyId={setSelectedSurveyId}
             />
           )}
 
@@ -267,6 +317,9 @@ export default function App() {
               selectedDetectionId={selectedDetectionId}
               onSelectDetectionId={setSelectedDetectionId}
               onOpenInMap={(id) => handleSelectDetectionAndNavigate(id, 'Geospatial Map')}
+              onOpenInPotholeIntelligence={(id) =>
+                handleSelectDetectionAndNavigate(id, 'Pothole Intelligence')
+              }
               triageMap={triageMap}
               onSetTriage={handleSetTriage}
               inspectionScope={inspectionScope}

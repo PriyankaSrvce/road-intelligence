@@ -53,8 +53,10 @@ def _db():
 
 from src.api.field import router as field_router
 from src.api.inspections import router as inspections_router
+from src.api.potholes import router as potholes_router
 app.include_router(field_router)
 app.include_router(inspections_router)
+app.include_router(potholes_router)
 
 
 # ---------------------------------------------------------------------------

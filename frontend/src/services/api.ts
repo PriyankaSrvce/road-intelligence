@@ -6,9 +6,18 @@ import type {
   FieldRouteResponse,
   FieldSummary,
   FieldSurveysResponse,
+  GisScopeResponse,
   HealthResponse,
+  InspectionPreviewResponse,
   InspectionRecord,
   InspectionResultsResponse,
+  PotholeCatalogItem,
+  PotholeDepthResult,
+  PotholeDetailResponse,
+  PotholeSimulationResponse,
+  ProfileType,
+  SegmentDetailResponse,
+  SurfaceShape,
 } from '../types'
 
 export const api = axios.create({
@@ -92,8 +101,61 @@ export async function getInspectionCorridors(): Promise<{ items: CorridorOption[
   return data
 }
 
-export async function listInspections(): Promise<{ items: InspectionRecord[] }> {
-  const { data } = await api.get<{ items: InspectionRecord[] }>('/inspections')
+export async function createAreaCorridor(payload: {
+  name: string
+  corridor_id?: string
+  notes?: string
+}): Promise<CorridorOption> {
+  const { data } = await api.post<CorridorOption>('/inspections/corridors', payload)
+  return data
+}
+
+export async function listInspections(
+  corridorId?: string
+): Promise<{ items: InspectionRecord[] }> {
+  const { data } = await api.get<{ items: InspectionRecord[] }>('/inspections', {
+    params: corridorId && corridorId !== 'ALL' ? { corridor_id: corridorId } : undefined,
+  })
+  return data
+}
+
+export async function getInspectionPreview(
+  inspectionId: string
+): Promise<InspectionPreviewResponse> {
+  const { data } = await api.get<InspectionPreviewResponse>(
+    `/inspections/${encodeURIComponent(inspectionId)}/preview`
+  )
+  return data
+}
+
+export async function updateInspectionPairings(
+  inspectionId: string,
+  pairings: Array<{
+    file_id: string
+    paired_gps_file_id: string | null
+    gps_offset_s: number
+    video_start_utc?: string | null
+  }>
+): Promise<InspectionPreviewResponse> {
+  const { data } = await api.put<InspectionPreviewResponse>(
+    `/inspections/${encodeURIComponent(inspectionId)}/pairings`,
+    { pairings }
+  )
+  return data
+}
+
+export async function deleteInspectionFile(inspectionId: string, fileId: string) {
+  const { data } = await api.delete(
+    `/inspections/${encodeURIComponent(inspectionId)}/files/${encodeURIComponent(fileId)}`
+  )
+  return data
+}
+
+export async function getFieldGisScope(params: {
+  corridor_id?: string
+  inspection_id?: string
+}): Promise<GisScopeResponse> {
+  const { data } = await api.get<GisScopeResponse>('/field/gis-scope', { params })
   return data
 }
 
@@ -133,13 +195,6 @@ export async function uploadInspectionFiles(
   return data
 }
 
-export async function deleteInspectionFile(inspectionId: string, fileId: string) {
-  const { data } = await api.delete(
-    `/inspections/${encodeURIComponent(inspectionId)}/files/${encodeURIComponent(fileId)}`
-  )
-  return data
-}
-
 export async function startInspection(inspectionId: string): Promise<{
   inspection_id: string
   status: string
@@ -160,6 +215,64 @@ export async function getInspectionResults(
 ): Promise<InspectionResultsResponse> {
   const { data } = await api.get<InspectionResultsResponse>(
     `/inspections/${encodeURIComponent(inspectionId)}/results`
+  )
+  return data
+}
+
+export async function getFieldSegmentDetail(
+  segmentId: string
+): Promise<SegmentDetailResponse> {
+  const { data } = await api.get<SegmentDetailResponse>(
+    `/field/segments/${encodeURIComponent(segmentId)}`
+  )
+  return data
+}
+
+export async function getPotholeCatalog(params?: {
+  class_name?: string
+  corridor_id?: string
+  inspection_id?: string
+  search?: string
+  limit?: number
+}): Promise<{ total: number; items: PotholeCatalogItem[] }> {
+  const { data } = await api.get<{ total: number; items: PotholeCatalogItem[] }>(
+    '/potholes/catalog',
+    { params }
+  )
+  return data
+}
+
+export async function getPotholeDetail(
+  detectionId: string
+): Promise<PotholeDetailResponse> {
+  const { data } = await api.get<PotholeDetailResponse>(
+    `/potholes/${encodeURIComponent(detectionId)}`
+  )
+  return data
+}
+
+export async function simulatePothole(payload: {
+  detection_id?: string | null
+  source_type?: 'field_csv' | 'inspection' | 'manual'
+  length_cm: number
+  width_cm: number
+  max_depth_cm: number
+  surface_shape: SurfaceShape
+  profile_type: ProfileType
+  grid_resolution?: number
+  save?: boolean
+}): Promise<PotholeSimulationResponse> {
+  const { data } = await api.post<PotholeSimulationResponse>('/potholes/simulate', payload)
+  return data
+}
+
+export async function estimatePotholeDepth(
+  detectionId: string,
+  preferredModel: 'depth_anything_v2_small' | 'midas_small' = 'depth_anything_v2_small'
+): Promise<PotholeDepthResult> {
+  const { data } = await api.post<PotholeDepthResult>(
+    `/potholes/${encodeURIComponent(detectionId)}/estimate-depth`,
+    { preferred_model: preferredModel }
   )
   return data
 }
