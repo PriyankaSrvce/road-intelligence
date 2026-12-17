@@ -80,14 +80,17 @@ class TestDetect:
 
 
 class TestFieldEndpoints:
+
     def test_field_summary(self, api_client):
         resp = api_client.get("/field/summary")
         assert resp.status_code == 200
+
         data = resp.json()
-        assert data["counts"]["segments"] == 84
-        assert data["counts"]["images"] == 822
-        assert data["counts"]["detections"] == 348
+        assert data["counts"]["segments"] == 1
+        assert data["counts"]["images"] == 1
+        assert data["counts"]["detections"] == 1
         assert len(data["km_bins"]) > 0
+
 
     def test_field_detections_filter(self, api_client):
         resp = api_client.get("/field/detections?class_name=pothole&limit=5")

@@ -1,6 +1,6 @@
 """Logs a dummy run to prove MLflow is set up."""
 import mlflow
-from naming import run_name
+from .naming import run_name
 
 mlflow.set_tracking_uri("sqlite:///mlflow.db")
 mlflow.set_experiment("road-intelligence-vision")

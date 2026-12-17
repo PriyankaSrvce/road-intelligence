@@ -541,6 +541,11 @@ def estimate_detection_depth(detection_id: str, payload: EstimateDepthRequest):
         "detection_id": detection_id,
         "created_at": created_at,
         "depth_map_url": _depth_media_url(rel_map_path),
+        "is_experimental": True,
+        "metric_scale_calibrated": False,
+        "physical_depth_cm": None,
+        "physical_volume_cm3": None,
+        "physical_volume_liters": None,
         **result,
     }
 
