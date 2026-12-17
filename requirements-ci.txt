@@ -1,0 +1,10 @@
+# Lightweight CI dependencies for lint and unit/API tests
+ruff
+pytest
+pyyaml
+numpy
+opencv-python-headless
+fastapi
+httpx
+python-multipart
+pillow
