@@ -4,64 +4,90 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { RotateCcw, Grid as GridIcon } from 'lucide-react'
 import { cx } from '../lib/utils'
 
-interface PotholeThreeSceneProps {
-  xCoordsCm: number[]
-  yCoordsCm: number[]
-  depthGridCm: number[][]
-  maxDepthCm: number
+interface PointCloudPoint {
+  x: number
+  y: number
+  z: number
+  in_mask: number
 }
 
-function depthToColor(ratio: number): THREE.Color {
-  // 0 = asphalt slate (#475569), 0.45 = amber (#F59E0B), 1.0 = deep cavity red (#DC2626)
-  const r = Math.min(Math.max(ratio, 0), 1)
-  if (r <= 0.01) {
+interface PotholeThreeSceneProps {
+  xCoords: number[]
+  yCoords: number[]
+  zGrid: number[][]
+  maskGrid?: boolean[][]
+  pointCloud?: PointCloudPoint[]
+  maxDepth: number
+  xyUnit?: 'px' | 'cm'
+  zUnit?: 'rel' | 'cm'
+  isExperimental?: boolean
+}
+
+type ViewMode = 'both' | 'mesh' | 'points'
+
+function depthToColor(ratio: number, inMask: boolean): THREE.Color {
+  if (!inMask && ratio <= 0.02) {
     return new THREE.Color('#64748B')
   }
-  if (r < 0.5) {
-    const t = r / 0.5
-    return new THREE.Color('#475569').lerp(new THREE.Color('#F59E0B'), t)
+  const r = Math.min(Math.max(ratio, 0), 1)
+  if (r <= 0.02) {
+    return new THREE.Color('#475569')
   }
-  const t = (r - 0.5) / 0.5
+  if (r < 0.45) {
+    const t = r / 0.45
+    return new THREE.Color('#38BDF8').lerp(new THREE.Color('#F59E0B'), t)
+  }
+  const t = (r - 0.45) / 0.55
   return new THREE.Color('#F59E0B').lerp(new THREE.Color('#DC2626'), t)
 }
 
 export default function PotholeThreeScene({
-  xCoordsCm,
-  yCoordsCm,
-  depthGridCm,
-  maxDepthCm,
+  xCoords,
+  yCoords,
+  zGrid,
+  maskGrid,
+  pointCloud,
+  maxDepth,
+  xyUnit = 'px',
+  zUnit = 'rel',
+  isExperimental = true,
 }: PotholeThreeSceneProps) {
   const mountRef = useRef<HTMLDivElement>(null)
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
   const controlsRef = useRef<OrbitControls | null>(null)
   const meshRef = useRef<THREE.Mesh | null>(null)
   const wireRef = useRef<THREE.Mesh | null>(null)
+  const pointsRef = useRef<THREE.Points | null>(null)
+  const gridHelperRef = useRef<THREE.GridHelper | null>(null)
 
   const [showWireframe, setShowWireframe] = useState(true)
+  const [viewMode, setViewMode] = useState<ViewMode>('both')
 
-  const maxSpan = Math.max(
-    xCoordsCm.length ? Math.abs(xCoordsCm[xCoordsCm.length - 1] - xCoordsCm[0]) : 60,
-    yCoordsCm.length ? Math.abs(yCoordsCm[yCoordsCm.length - 1] - yCoordsCm[0]) : 45,
-    30
-  )
+  const spanX = xCoords.length ? Math.abs(xCoords[xCoords.length - 1] - xCoords[0]) : 100
+  const spanY = yCoords.length ? Math.abs(yCoords[yCoords.length - 1] - yCoords[0]) : 80
+  const maxSpan = Math.max(spanX, spanY, 20)
+
+  // Scale depth visually so relative depth (e.g. 0.02..0.15) is clearly inspectable in 3D space
+  const safeMaxDepth = maxDepth > 0 ? maxDepth : 0.05
+  const visualDepthTarget = maxSpan * 0.26
+  const zVisualScale = visualDepthTarget / safeMaxDepth
 
   const setCameraPreset = (preset: 'iso' | 'top' | 'side') => {
     const cam = cameraRef.current
     const ctrl = controlsRef.current
     if (!cam || !ctrl) return
-    const dist = maxSpan * 1.15
-    ctrl.target.set(0, -maxDepthCm * 0.25, 0)
+    const dist = maxSpan * 1.25
+    ctrl.target.set(0, -visualDepthTarget * 0.25, 0)
     if (preset === 'iso') {
       cam.position.set(dist * 0.72, dist * 0.62, dist * 0.78)
     } else if (preset === 'top') {
-      cam.position.set(0, dist * 1.25, 0.01)
+      cam.position.set(0, dist * 1.35, 0.01)
     } else {
-      cam.position.set(0, maxDepthCm * 0.4, dist * 1.1)
+      cam.position.set(0, visualDepthTarget * 0.35, dist * 1.15)
     }
     ctrl.update()
   }
 
-  // Initialize Three.js scene once
   useEffect(() => {
     const container = mountRef.current
     if (!container) return
@@ -72,8 +98,8 @@ export default function PotholeThreeScene({
     const scene = new THREE.Scene()
     scene.background = new THREE.Color('#0F172A')
 
-    const camera = new THREE.PerspectiveCamera(42, width / height, 0.5, 2000)
-    camera.position.set(65, 55, 70)
+    const camera = new THREE.PerspectiveCamera(42, width / height, 0.5, 4000)
+    camera.position.set(80, 65, 85)
     cameraRef.current = camera
 
     const renderer = new THREE.WebGLRenderer({ antialias: true })
@@ -85,29 +111,32 @@ export default function PotholeThreeScene({
     const controls = new OrbitControls(camera, renderer.domElement)
     controls.enableDamping = true
     controls.dampingFactor = 0.08
-    controls.minDistance = 15
-    controls.maxDistance = 450
+    controls.minDistance = 8
+    controls.maxDistance = 1500
     controlsRef.current = controls
 
-    const ambient = new THREE.AmbientLight(0xffffff, 0.85)
+    const ambient = new THREE.AmbientLight(0xffffff, 0.88)
     scene.add(ambient)
     const dirLight = new THREE.DirectionalLight(0xffffff, 1.1)
-    dirLight.position.set(60, 110, 50)
+    dirLight.position.set(80, 140, 60)
     scene.add(dirLight)
     const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.45)
-    fillLight.position.set(-70, 50, -60)
+    fillLight.position.set(-80, 60, -70)
     scene.add(fillLight)
 
-    const grid = new THREE.GridHelper(220, 22, 0x334155, 0x1e293b)
+    const grid = new THREE.GridHelper(300, 20, 0x334155, 0x1e293b)
     grid.position.y = -0.05
     scene.add(grid)
+    gridHelperRef.current = grid
 
     const geom = new THREE.BufferGeometry()
     const mat = new THREE.MeshStandardMaterial({
       vertexColors: true,
       roughness: 0.72,
-      metalness: 0.08,
+      metalness: 0.06,
       side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.92,
     })
     const mesh = new THREE.Mesh(geom, mat)
     scene.add(mesh)
@@ -117,12 +146,23 @@ export default function PotholeThreeScene({
       color: 0xe2e8f0,
       wireframe: true,
       transparent: true,
-      opacity: 0.16,
+      opacity: 0.14,
     })
     const wire = new THREE.Mesh(geom, wireMat)
     wire.position.y = 0.05
     scene.add(wire)
     wireRef.current = wire
+
+    const ptGeom = new THREE.BufferGeometry()
+    const ptMat = new THREE.PointsMaterial({
+      size: 2.8,
+      vertexColors: true,
+      sizeAttenuation: true,
+    })
+    const points = new THREE.Points(ptGeom, ptMat)
+    points.position.y = 0.15
+    scene.add(points)
+    pointsRef.current = points
 
     const handleResize = () => {
       if (!container) return
@@ -151,36 +191,41 @@ export default function PotholeThreeScene({
       geom.dispose()
       mat.dispose()
       wireMat.dispose()
+      ptGeom.dispose()
+      ptMat.dispose()
       renderer.dispose()
       cameraRef.current = null
       controlsRef.current = null
       meshRef.current = null
       wireRef.current = null
+      pointsRef.current = null
+      gridHelperRef.current = null
     }
   }, [])
 
-  // Update mesh geometry & vertex colors whenever simulated grid changes
   useEffect(() => {
     const mesh = meshRef.current
     const wire = wireRef.current
-    if (!mesh || !xCoordsCm.length || !yCoordsCm.length || !depthGridCm.length) return
+    const points = pointsRef.current
+    const grid = gridHelperRef.current
+    if (!mesh || !xCoords.length || !yCoords.length || !zGrid.length) return
 
-    const nx = xCoordsCm.length
-    const ny = yCoordsCm.length
+    const nx = xCoords.length
+    const ny = yCoords.length
     const positions: number[] = []
     const colors: number[] = []
     const indices: number[] = []
 
-    const safeMax = maxDepthCm > 0 ? maxDepthCm : 1
-
     for (let iy = 0; iy < ny; iy++) {
-      const y = yCoordsCm[iy]
-      const row = depthGridCm[iy] || []
+      const y = yCoords[iy]
+      const row = zGrid[iy] || []
+      const maskRow = maskGrid?.[iy]
       for (let ix = 0; ix < nx; ix++) {
-        const x = xCoordsCm[ix]
+        const x = xCoords[ix]
         const d = row[ix] ?? 0
-        positions.push(x, -d, y)
-        const c = depthToColor(d / safeMax)
+        const inMask = maskRow ? Boolean(maskRow[ix]) : d > 0
+        positions.push(x, -d * zVisualScale, y)
+        const c = depthToColor(d / safeMaxDepth, inMask)
         colors.push(c.r, c.g, c.b)
       }
     }
@@ -206,13 +251,55 @@ export default function PotholeThreeScene({
     mesh.geometry = geom
     if (wire) wire.geometry = geom
     oldGeom.dispose()
-  }, [xCoordsCm, yCoordsCm, depthGridCm, maxDepthCm])
+
+    if (points) {
+      const ptPos: number[] = []
+      const ptCol: number[] = []
+      const srcPoints =
+        pointCloud && pointCloud.length > 0
+          ? pointCloud
+          : xCoords.flatMap((x, ix) =>
+              yCoords.map((y, iy) => ({
+                x,
+                y,
+                z: zGrid[iy]?.[ix] ?? 0,
+                in_mask: maskGrid?.[iy]?.[ix] ? 1 : 0,
+              }))
+            )
+
+      for (const pt of srcPoints) {
+        ptPos.push(pt.x, -pt.z * zVisualScale, pt.y)
+        const c = depthToColor(pt.z / safeMaxDepth, pt.in_mask > 0.5)
+        ptCol.push(c.r, c.g, c.b)
+      }
+
+      const ptGeom = new THREE.BufferGeometry()
+      ptGeom.setAttribute('position', new THREE.Float32BufferAttribute(ptPos, 3))
+      ptGeom.setAttribute('color', new THREE.Float32BufferAttribute(ptCol, 3))
+      const oldPtGeom = points.geometry
+      points.geometry = ptGeom
+      oldPtGeom.dispose()
+      const mat = points.material as THREE.PointsMaterial
+      mat.size = Math.max(1.4, maxSpan * 0.018)
+    }
+
+    if (grid) {
+      const s = Math.max(1, (maxSpan * 1.4) / 300)
+      grid.scale.set(s, 1, s)
+    }
+  }, [xCoords, yCoords, zGrid, maskGrid, pointCloud, safeMaxDepth, zVisualScale, maxSpan])
 
   useEffect(() => {
-    if (wireRef.current) {
-      wireRef.current.visible = showWireframe
+    if (meshRef.current) {
+      meshRef.current.visible = viewMode === 'mesh' || viewMode === 'both'
     }
-  }, [showWireframe])
+    if (wireRef.current) {
+      wireRef.current.visible = showWireframe && (viewMode === 'mesh' || viewMode === 'both')
+    }
+    if (pointsRef.current) {
+      pointsRef.current.visible = viewMode === 'points' || viewMode === 'both'
+    }
+  }, [showWireframe, viewMode])
 
   useEffect(() => {
     setCameraPreset('iso')
@@ -223,13 +310,38 @@ export default function PotholeThreeScene({
     <div className="flex flex-col border border-[#E2E8F0] rounded-lg overflow-hidden bg-slate-950">
       <div className="px-3 py-2 bg-[#F8FAFC] border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2">
-          <span className="font-semibold text-[#172B4D]">Interactive 3D Mesh (Three.js)</span>
-          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[#92400E] font-semibold">
-            SIMULATED
+          <span className="font-semibold text-[#172B4D]">Reconstructed 3D Surface & Point Cloud</span>
+          <span
+            className={cx(
+              'font-mono text-[10px] px-1.5 py-0.5 rounded border font-semibold',
+              isExperimental
+                ? 'bg-amber-50 border-amber-200 text-[#92400E]'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            )}
+          >
+            {isExperimental ? 'EXPERIMENTAL RELATIVE' : 'CALIBRATED METRIC'}
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="inline-flex rounded border border-[#E2E8F0] bg-white overflow-hidden">
+            {(['both', 'mesh', 'points'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setViewMode(mode)}
+                className={cx(
+                  'px-2 py-1 text-[11px] font-medium capitalize',
+                  viewMode === mode
+                    ? 'bg-[#2563EB] text-white'
+                    : 'text-[#64748B] hover:bg-slate-50'
+                )}
+              >
+                {mode === 'both' ? 'Mesh + Points' : mode === 'mesh' ? 'Mesh' : 'Point Cloud'}
+              </button>
+            ))}
+          </div>
+
           <button
             type="button"
             onClick={() => setCameraPreset('iso')}
@@ -261,27 +373,27 @@ export default function PotholeThreeScene({
                 : 'bg-white border-[#E2E8F0] text-[#64748B]'
             )}
             title="Toggle mesh wireframe"
-            aria-label="Toggle mesh wireframe"
           >
-            <GridIcon className="w-3.5 h-3.5" aria-hidden="true" />
+            <GridIcon className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
             onClick={() => setCameraPreset('iso')}
-            className="p-1.5 rounded bg-white border border-[#E2E8F0] text-[#434655] hover:text-[#2563EB]"
+            className="p-1.5 rounded bg-white border border-[#E2E8F0] hover:bg-blue-50 text-[#64748B]"
             title="Reset 3D camera"
-            aria-label="Reset 3D camera"
           >
-            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+            <RotateCcw className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
-      <div className="relative w-full h-[330px]">
-        <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
-        <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-slate-900/80 text-slate-200 font-mono text-[10px] pointer-events-none">
-          Drag to orbit • Scroll to zoom • Right-drag to pan
-        </div>
+      <div ref={mountRef} className="w-full h-[360px]" />
+
+      <div className="px-3 py-1.5 bg-slate-900 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300 font-mono">
+        <span>Drag: Orbit • Scroll: Zoom • Right-drag: Pan</span>
+        <span>
+          XY: {xyUnit} • Depth: {zUnit === 'cm' ? 'cm (calibrated)' : 'relative disparity (visually scaled)'}
+        </span>
       </div>
     </div>
   )

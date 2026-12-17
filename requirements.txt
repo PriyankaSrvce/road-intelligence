@@ -3,6 +3,8 @@
 # Computer vision and model inference
 ultralytics==8.4.190
 opencv-python==5.0.0.93
+transformers>=4.48.0
+timm>=1.0.0
 
 # Data science
 pandas==2.3.3

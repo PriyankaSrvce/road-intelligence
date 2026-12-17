@@ -184,3 +184,68 @@ CREATE TABLE inspection_gps_tracks (
   created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE camera_calibrations (
+  calibration_id         TEXT PRIMARY KEY,
+  name                   TEXT NOT NULL,
+  calibration_type       TEXT NOT NULL,
+  status                 TEXT NOT NULL,
+  metric_scale_validated SMALLINT NOT NULL DEFAULT 0,
+  depth_scale_validated  SMALLINT NOT NULL DEFAULT 0,
+  image_width            INT,
+  image_height           INT,
+  fx                     REAL,
+  fy                     REAL,
+  cx                     REAL,
+  cy                     REAL,
+  distortion_json        TEXT,
+  reprojection_error_px  REAL,
+  cm_per_px              REAL,
+  depth_scale_cm         REAL,
+  uncertainty_pct        REAL,
+  notes                  TEXT,
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE pothole_reconstructions (
+  reconstruction_id      TEXT PRIMARY KEY,
+  detection_id           TEXT NOT NULL,
+  source_type            TEXT NOT NULL,
+  calibration_id         TEXT,
+  depth_model_id         TEXT NOT NULL,
+  reconstruction_status  TEXT NOT NULL,
+  metric_calibrated      SMALLINT NOT NULL DEFAULT 0,
+  surface_area_px        INT NOT NULL,
+  max_rel_depth          REAL NOT NULL,
+  mean_rel_depth         REAL NOT NULL,
+  surface_irregularity   REAL NOT NULL,
+  road_plane_fit_rms     REAL NOT NULL,
+  length_cm              REAL,
+  width_cm               REAL,
+  surface_area_cm2       REAL,
+  max_depth_cm           REAL,
+  volume_cm3             REAL,
+  volume_liters          REAL,
+  volume_m3              REAL,
+  measurement_confidence REAL NOT NULL,
+  segmentation_json      TEXT,
+  seg_overlay_path       TEXT,
+  depth_map_path         TEXT,
+  side_by_side_path      TEXT,
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE pothole_severity_assessments (
+  severity_id            TEXT PRIMARY KEY,
+  detection_id           TEXT NOT NULL,
+  reconstruction_id      TEXT,
+  severity_level         TEXT NOT NULL,
+  severity_index         REAL,
+  measurement_basis      TEXT NOT NULL,
+  metric_calibrated      SMALLINT NOT NULL DEFAULT 0,
+  available_signals_json TEXT,
+  missing_signals_json   TEXT,
+  recommended_action     TEXT,
+  rationale              TEXT,
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+

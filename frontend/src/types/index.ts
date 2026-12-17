@@ -511,6 +511,151 @@ export interface SegmentDetailResponse {
     image_url: string | null
   }>
   maintenance: MaintenanceRecommendation
+  reconstructions?: Array<Record<string, unknown>>
+  severity_assessments?: Array<Record<string, unknown>>
+  calibrations?: CameraCalibration[]
+}
+
+export interface CameraCalibration {
+  calibration_id: string
+  name: string
+  method: 'checkerboard' | 'reference_marker' | 'manual'
+  image_width: number | null
+  image_height: number | null
+  fx: number | null
+  fy: number | null
+  cx: number | null
+  cy: number | null
+  intrinsic_matrix: number[][] | null
+  distortion_coeffs: number[] | null
+  reprojection_error_px: number | null
+  cm_per_px: number | null
+  depth_scale_cm: number | null
+  reference_width_cm: number | null
+  reference_pixel_width: number | null
+  checkerboard_cols: number | null
+  checkerboard_rows: number | null
+  square_size_cm: number | null
+  metric_scale_validated: boolean
+  uncertainty_pct: number | null
+  notes: string | null
+  created_at: string
+}
+
+export interface PotholeReconstructionResult {
+  status: string
+  reconstruction_status: string
+  is_experimental: boolean
+  planar_calibrated: boolean
+  metric_calibrated: boolean
+  physical_dimensions_available: boolean
+  depth_model: {
+    model_id: string
+    model_name: string
+    backend: string
+    metric_scale: boolean
+    raw_disparity_min?: number
+    raw_disparity_max?: number
+  }
+  segmentation: {
+    method: string
+    area_px: number
+    bbox_area_px: number
+    fill_ratio: number
+    compactness: number
+    segmentation_quality: number
+  }
+  roi_bounds: { x1: number; y1: number; x2: number; y2: number }
+  geometry: {
+    surface_area_px: number
+    span_x_px: number
+    span_y_px: number
+    max_rel_depth: number
+    mean_rel_depth: number
+    surface_irregularity: number
+    road_plane_fit_rms: number
+    length_cm: number | null
+    width_cm: number | null
+    surface_area_cm2: number | null
+    max_depth_cm: number | null
+    mean_depth_cm: number | null
+    volume_cm3: number | null
+    volume_liters: number | null
+    volume_m3: number | null
+    xy_unit: 'px' | 'cm'
+    z_unit: 'rel' | 'cm'
+  }
+  measurement_confidence: number
+  uncertainty: {
+    calibration_uncertainty_pct: number | null
+    road_plane_fit_rms: number
+    note: string
+  }
+  mesh: {
+    x_coords: number[]
+    y_coords: number[]
+    z_grid: number[][]
+    mask_grid: boolean[][]
+    point_cloud: Array<{ x: number; y: number; z: number; in_mask: number }>
+  }
+  cross_sections: {
+    longitudinal_x: Array<{ pos: number; depth: number }>
+    transverse_y: Array<{ pos: number; depth: number }>
+  }
+}
+
+export interface PotholeSeverityAssessment {
+  severity_level: 'critical' | 'high' | 'moderate' | 'low' | 'insufficient_data'
+  severity_index: number | null
+  measurement_basis: 'calibrated_metric' | 'experimental_relative' | 'bbox_only' | 'insufficient'
+  metric_calibrated: boolean
+  available_signals: Record<string, number>
+  missing_signals: string[]
+  recommended_action: string
+  rationale: string
+}
+
+export interface PotholeReconstructResponse {
+  reconstruction_id: string
+  severity_id: string
+  detection_id: string
+  created_at: string
+  seg_overlay_url: string
+  depth_map_url: string
+  side_by_side_url: string
+  calibration: CameraCalibration | null
+  reconstruction: PotholeReconstructionResult
+  severity: PotholeSeverityAssessment
+}
+
+export interface PotholeUploadAnalyzeResponse {
+  upload_id: string
+  image_url: string
+  yolo: {
+    model_name: string
+    conf_threshold: number
+    detection_count: number
+    detections: Array<{
+      class_id: number
+      class_name: string
+      confidence: number
+      bbox: { x_min: number; y_min: number; x_max: number; y_max: number }
+    }>
+    annotated_image_url: string | null
+  }
+  selected_detection: {
+    class_id: number
+    class_name: string
+    confidence: number
+    bbox: { x_min: number; y_min: number; x_max: number; y_max: number }
+  } | null
+  reconstruction_id: string | null
+  seg_overlay_url: string | null
+  depth_map_url: string | null
+  side_by_side_url: string | null
+  calibration: CameraCalibration | null
+  reconstruction: PotholeReconstructionResult | null
+  severity: PotholeSeverityAssessment | null
 }
 
 export interface PotholeCatalogItem {
@@ -578,6 +723,151 @@ export interface PotholeSimulationResponse {
   methodology: string
   limitations: string
   maintenance: MaintenanceRecommendation
+  reconstructions?: Array<Record<string, unknown>>
+  severity_assessments?: Array<Record<string, unknown>>
+  calibrations?: CameraCalibration[]
+}
+
+export interface CameraCalibration {
+  calibration_id: string
+  name: string
+  method: 'checkerboard' | 'reference_marker' | 'manual'
+  image_width: number | null
+  image_height: number | null
+  fx: number | null
+  fy: number | null
+  cx: number | null
+  cy: number | null
+  intrinsic_matrix: number[][] | null
+  distortion_coeffs: number[] | null
+  reprojection_error_px: number | null
+  cm_per_px: number | null
+  depth_scale_cm: number | null
+  reference_width_cm: number | null
+  reference_pixel_width: number | null
+  checkerboard_cols: number | null
+  checkerboard_rows: number | null
+  square_size_cm: number | null
+  metric_scale_validated: boolean
+  uncertainty_pct: number | null
+  notes: string | null
+  created_at: string
+}
+
+export interface PotholeReconstructionResult {
+  status: string
+  reconstruction_status: string
+  is_experimental: boolean
+  planar_calibrated: boolean
+  metric_calibrated: boolean
+  physical_dimensions_available: boolean
+  depth_model: {
+    model_id: string
+    model_name: string
+    backend: string
+    metric_scale: boolean
+    raw_disparity_min?: number
+    raw_disparity_max?: number
+  }
+  segmentation: {
+    method: string
+    area_px: number
+    bbox_area_px: number
+    fill_ratio: number
+    compactness: number
+    segmentation_quality: number
+  }
+  roi_bounds: { x1: number; y1: number; x2: number; y2: number }
+  geometry: {
+    surface_area_px: number
+    span_x_px: number
+    span_y_px: number
+    max_rel_depth: number
+    mean_rel_depth: number
+    surface_irregularity: number
+    road_plane_fit_rms: number
+    length_cm: number | null
+    width_cm: number | null
+    surface_area_cm2: number | null
+    max_depth_cm: number | null
+    mean_depth_cm: number | null
+    volume_cm3: number | null
+    volume_liters: number | null
+    volume_m3: number | null
+    xy_unit: 'px' | 'cm'
+    z_unit: 'rel' | 'cm'
+  }
+  measurement_confidence: number
+  uncertainty: {
+    calibration_uncertainty_pct: number | null
+    road_plane_fit_rms: number
+    note: string
+  }
+  mesh: {
+    x_coords: number[]
+    y_coords: number[]
+    z_grid: number[][]
+    mask_grid: boolean[][]
+    point_cloud: Array<{ x: number; y: number; z: number; in_mask: number }>
+  }
+  cross_sections: {
+    longitudinal_x: Array<{ pos: number; depth: number }>
+    transverse_y: Array<{ pos: number; depth: number }>
+  }
+}
+
+export interface PotholeSeverityAssessment {
+  severity_level: 'critical' | 'high' | 'moderate' | 'low' | 'insufficient_data'
+  severity_index: number | null
+  measurement_basis: 'calibrated_metric' | 'experimental_relative' | 'bbox_only' | 'insufficient'
+  metric_calibrated: boolean
+  available_signals: Record<string, number>
+  missing_signals: string[]
+  recommended_action: string
+  rationale: string
+}
+
+export interface PotholeReconstructResponse {
+  reconstruction_id: string
+  severity_id: string
+  detection_id: string
+  created_at: string
+  seg_overlay_url: string
+  depth_map_url: string
+  side_by_side_url: string
+  calibration: CameraCalibration | null
+  reconstruction: PotholeReconstructionResult
+  severity: PotholeSeverityAssessment
+}
+
+export interface PotholeUploadAnalyzeResponse {
+  upload_id: string
+  image_url: string
+  yolo: {
+    model_name: string
+    conf_threshold: number
+    detection_count: number
+    detections: Array<{
+      class_id: number
+      class_name: string
+      confidence: number
+      bbox: { x_min: number; y_min: number; x_max: number; y_max: number }
+    }>
+    annotated_image_url: string | null
+  }
+  selected_detection: {
+    class_id: number
+    class_name: string
+    confidence: number
+    bbox: { x_min: number; y_min: number; x_max: number; y_max: number }
+  } | null
+  reconstruction_id: string | null
+  seg_overlay_url: string | null
+  depth_map_url: string | null
+  side_by_side_url: string | null
+  calibration: CameraCalibration | null
+  reconstruction: PotholeReconstructionResult | null
+  severity: PotholeSeverityAssessment | null
 }
 
 export interface PotholeDepthResult {
@@ -655,4 +945,149 @@ export interface PotholeDetailResponse {
     limitations: string
   }
   maintenance: MaintenanceRecommendation
+  reconstructions?: Array<Record<string, unknown>>
+  severity_assessments?: Array<Record<string, unknown>>
+  calibrations?: CameraCalibration[]
+}
+
+export interface CameraCalibration {
+  calibration_id: string
+  name: string
+  method: 'checkerboard' | 'reference_marker' | 'manual'
+  image_width: number | null
+  image_height: number | null
+  fx: number | null
+  fy: number | null
+  cx: number | null
+  cy: number | null
+  intrinsic_matrix: number[][] | null
+  distortion_coeffs: number[] | null
+  reprojection_error_px: number | null
+  cm_per_px: number | null
+  depth_scale_cm: number | null
+  reference_width_cm: number | null
+  reference_pixel_width: number | null
+  checkerboard_cols: number | null
+  checkerboard_rows: number | null
+  square_size_cm: number | null
+  metric_scale_validated: boolean
+  uncertainty_pct: number | null
+  notes: string | null
+  created_at: string
+}
+
+export interface PotholeReconstructionResult {
+  status: string
+  reconstruction_status: string
+  is_experimental: boolean
+  planar_calibrated: boolean
+  metric_calibrated: boolean
+  physical_dimensions_available: boolean
+  depth_model: {
+    model_id: string
+    model_name: string
+    backend: string
+    metric_scale: boolean
+    raw_disparity_min?: number
+    raw_disparity_max?: number
+  }
+  segmentation: {
+    method: string
+    area_px: number
+    bbox_area_px: number
+    fill_ratio: number
+    compactness: number
+    segmentation_quality: number
+  }
+  roi_bounds: { x1: number; y1: number; x2: number; y2: number }
+  geometry: {
+    surface_area_px: number
+    span_x_px: number
+    span_y_px: number
+    max_rel_depth: number
+    mean_rel_depth: number
+    surface_irregularity: number
+    road_plane_fit_rms: number
+    length_cm: number | null
+    width_cm: number | null
+    surface_area_cm2: number | null
+    max_depth_cm: number | null
+    mean_depth_cm: number | null
+    volume_cm3: number | null
+    volume_liters: number | null
+    volume_m3: number | null
+    xy_unit: 'px' | 'cm'
+    z_unit: 'rel' | 'cm'
+  }
+  measurement_confidence: number
+  uncertainty: {
+    calibration_uncertainty_pct: number | null
+    road_plane_fit_rms: number
+    note: string
+  }
+  mesh: {
+    x_coords: number[]
+    y_coords: number[]
+    z_grid: number[][]
+    mask_grid: boolean[][]
+    point_cloud: Array<{ x: number; y: number; z: number; in_mask: number }>
+  }
+  cross_sections: {
+    longitudinal_x: Array<{ pos: number; depth: number }>
+    transverse_y: Array<{ pos: number; depth: number }>
+  }
+}
+
+export interface PotholeSeverityAssessment {
+  severity_level: 'critical' | 'high' | 'moderate' | 'low' | 'insufficient_data'
+  severity_index: number | null
+  measurement_basis: 'calibrated_metric' | 'experimental_relative' | 'bbox_only' | 'insufficient'
+  metric_calibrated: boolean
+  available_signals: Record<string, number>
+  missing_signals: string[]
+  recommended_action: string
+  rationale: string
+}
+
+export interface PotholeReconstructResponse {
+  reconstruction_id: string
+  severity_id: string
+  detection_id: string
+  created_at: string
+  seg_overlay_url: string
+  depth_map_url: string
+  side_by_side_url: string
+  calibration: CameraCalibration | null
+  reconstruction: PotholeReconstructionResult
+  severity: PotholeSeverityAssessment
+}
+
+export interface PotholeUploadAnalyzeResponse {
+  upload_id: string
+  image_url: string
+  yolo: {
+    model_name: string
+    conf_threshold: number
+    detection_count: number
+    detections: Array<{
+      class_id: number
+      class_name: string
+      confidence: number
+      bbox: { x_min: number; y_min: number; x_max: number; y_max: number }
+    }>
+    annotated_image_url: string | null
+  }
+  selected_detection: {
+    class_id: number
+    class_name: string
+    confidence: number
+    bbox: { x_min: number; y_min: number; x_max: number; y_max: number }
+  } | null
+  reconstruction_id: string | null
+  seg_overlay_url: string | null
+  depth_map_url: string | null
+  side_by_side_url: string | null
+  calibration: CameraCalibration | null
+  reconstruction: PotholeReconstructionResult | null
+  severity: PotholeSeverityAssessment | null
 }

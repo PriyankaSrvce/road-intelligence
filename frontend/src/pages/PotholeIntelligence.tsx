@@ -2,21 +2,30 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Box,
+  Camera,
+  CheckCircle2,
   Cpu,
   Layers,
   MapPin,
-  Save,
+  Ruler,
   ShieldAlert,
   Sliders,
+  Trash2,
+  Upload,
   Wrench,
 } from 'lucide-react'
 import PotholeThreeScene from '../components/PotholeThreeScene'
 import {
-  estimatePotholeDepth,
+  calibrateCheckerboard,
+  calibrateManual,
+  calibrateReferenceMarker,
+  deleteCalibration,
+  getCalibrations,
   getFieldGisScope,
   getPotholeCatalog,
   getPotholeDetail,
-  simulatePothole,
+  reconstructPothole,
+  uploadAndAnalyzePothole,
 } from '../services/api'
 import {
   bandStyle,
@@ -26,14 +35,15 @@ import {
   formatUtcToIst,
 } from '../lib/utils'
 import type {
+  CameraCalibration,
   CorridorOption,
   GisScopeSurveyOption,
   PotholeCatalogItem,
-  PotholeDepthResult,
   PotholeDetailResponse,
-  PotholeSimulationResponse,
-  ProfileType,
-  SurfaceShape,
+  PotholeReconstructResponse,
+  PotholeReconstructionResult,
+  PotholeSeverityAssessment,
+  PotholeUploadAnalyzeResponse,
 } from '../types'
 
 interface PotholeIntelligenceProps {
@@ -47,45 +57,49 @@ interface PotholeIntelligenceProps {
 }
 
 function DepthHeatmapCanvas({
-  depthGridCm,
-  maxDepthCm,
-  lengthCm,
-  widthCm,
+  zGrid,
+  maxDepth,
+  spanX,
+  spanY,
+  xyUnit,
+  zUnit,
 }: {
-  depthGridCm: number[][]
-  maxDepthCm: number
-  lengthCm: number
-  widthCm: number
+  zGrid: number[][]
+  maxDepth: number
+  spanX: number
+  spanY: number
+  xyUnit: 'px' | 'cm'
+  zUnit: 'rel' | 'cm'
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
 
   useEffect(() => {
     const canvas = canvasRef.current
-    if (!canvas || !depthGridCm.length) return
-    const ny = depthGridCm.length
-    const nx = depthGridCm[0]?.length || 0
+    if (!canvas || !zGrid.length) return
+    const ny = zGrid.length
+    const nx = zGrid[0]?.length || 0
     if (!nx) return
 
     const ctx = canvas.getContext('2d')
     if (!ctx) return
 
     const imgData = ctx.createImageData(nx, ny)
-    const safeMax = maxDepthCm > 0 ? maxDepthCm : 1
+    const safeMax = maxDepth > 0 ? maxDepth : 1
     for (let iy = 0; iy < ny; iy++) {
       for (let ix = 0; ix < nx; ix++) {
-        const d = depthGridCm[iy][ix] ?? 0
+        const d = zGrid[iy][ix] ?? 0
         const r = Math.min(Math.max(d / safeMax, 0), 1)
         let red = 100
         let green = 116
         let blue = 139
-        if (r > 0.01) {
-          if (r < 0.5) {
-            const t = r / 0.5
-            red = Math.round(71 + t * (245 - 71))
-            green = Math.round(85 + t * (158 - 85))
-            blue = Math.round(105 + t * (11 - 105))
+        if (r > 0.02) {
+          if (r < 0.45) {
+            const t = r / 0.45
+            red = Math.round(56 + t * (245 - 56))
+            green = Math.round(189 + t * (158 - 189))
+            blue = Math.round(248 + t * (11 - 248))
           } else {
-            const t = (r - 0.5) / 0.5
+            const t = (r - 0.45) / 0.55
             red = Math.round(245 + t * (220 - 245))
             green = Math.round(158 + t * (38 - 158))
             blue = Math.round(11 + t * (38 - 11))
@@ -107,20 +121,22 @@ function DepthHeatmapCanvas({
     ctx.imageSmoothingEnabled = true
     ctx.clearRect(0, 0, canvas.width, canvas.height)
     ctx.drawImage(off, 0, 0, canvas.width, canvas.height)
-  }, [depthGridCm, maxDepthCm])
+  }, [zGrid, maxDepth])
 
   return (
     <div className="flex flex-col gap-2">
       <div className="relative rounded border border-[#E2E8F0] overflow-hidden bg-slate-900">
-        <canvas ref={canvasRef} width={360} height={220} className="w-full h-48 block" />
-        <div className="absolute bottom-2 left-2 px-2 py-0.5 bg-slate-950/80 text-white font-mono text-[10px] rounded">
-          Top-Down Depth Map ({lengthCm} × {widthCm} cm)
+        <canvas ref={canvasRef} width={360} height={210} className="w-full h-44 block" />
+        <div className="absolute bottom-2 left-2 px-2 py-0.5 bg-slate-950/85 text-white font-mono text-[10px] rounded">
+          Cavity Residual Heatmap ({spanX.toFixed(1)} × {spanY.toFixed(1)} {xyUnit})
         </div>
       </div>
       <div className="flex items-center justify-between font-mono text-[10px] text-[#64748B]">
-        <span>0.0 cm (Road Surface)</span>
-        <div className="h-2 flex-1 mx-3 rounded bg-gradient-to-r from-[#475569] via-[#F59E0B] to-[#DC2626]" />
-        <span>{maxDepthCm.toFixed(1)} cm (Max Depth)</span>
+        <span>0.0 {zUnit} (Road Plane)</span>
+        <div className="h-2 flex-1 mx-3 rounded bg-gradient-to-r from-[#38BDF8] via-[#F59E0B] to-[#DC2626]" />
+        <span>
+          {maxDepth.toFixed(zUnit === 'cm' ? 2 : 4)} {zUnit} (Max)
+        </span>
       </div>
     </div>
   )
@@ -129,42 +145,44 @@ function DepthHeatmapCanvas({
 function CrossSectionChart({
   pointsX,
   pointsY,
-  maxDepthCm,
-  lengthCm,
-  widthCm,
+  maxDepth,
+  xyUnit,
+  zUnit,
 }: {
-  pointsX: Array<{ pos_cm: number; depth_cm: number }>
-  pointsY: Array<{ pos_cm: number; depth_cm: number }>
-  maxDepthCm: number
-  lengthCm: number
-  widthCm: number
+  pointsX: Array<{ pos: number; depth: number }>
+  pointsY: Array<{ pos: number; depth: number }>
+  maxDepth: number
+  xyUnit: 'px' | 'cm'
+  zUnit: 'rel' | 'cm'
 }) {
   const [axis, setAxis] = useState<'x' | 'y'>('x')
   const pts = axis === 'x' ? pointsX : pointsY
-  const span = axis === 'x' ? lengthCm : widthCm
 
   const W = 420
-  const H = 180
-  const padL = 38
+  const H = 176
+  const padL = 42
   const padR = 14
   const padT = 18
   const padB = 28
 
-  const safeDepth = Math.max(maxDepthCm, 1)
+  const safeDepth = maxDepth > 0 ? maxDepth : 0.05
   const plotW = W - padL - padR
   const plotH = H - padT - padB
+  const minPos = pts.length ? pts[0].pos : -1
+  const maxPos = pts.length ? pts[pts.length - 1].pos : 1
+  const span = Math.max(maxPos - minPos, 1)
 
   const pathD = useMemo(() => {
     if (!pts.length) return ''
     return pts
       .map((p, idx) => {
-        const xNorm = (p.pos_cm + span / 2) / (span || 1)
+        const xNorm = (p.pos - minPos) / span
         const px = padL + xNorm * plotW
-        const py = padT + (p.depth_cm / safeDepth) * plotH
+        const py = padT + Math.min(1, Math.max(0, p.depth / safeDepth)) * plotH
         return `${idx === 0 ? 'M' : 'L'} ${px.toFixed(1)} ${py.toFixed(1)}`
       })
       .join(' ')
-  }, [pts, span, safeDepth, plotW, plotH])
+  }, [pts, minPos, span, safeDepth, plotW, plotH])
 
   const areaD = pathD
     ? `${pathD} L ${(padL + plotW).toFixed(1)} ${padT} L ${padL} ${padT} Z`
@@ -198,885 +216,1208 @@ function CrossSectionChart({
         </div>
       </div>
 
-      <div className="border border-[#E2E8F0] rounded bg-[#F8FAFC] p-2">
-        <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-44">
-          <line x1={padL} y1={padT} x2={padL + plotW} y2={padT} stroke="#94A3B8" strokeDasharray="3,3" />
-          <line x1={padL} y1={padT + plotH} x2={padL + plotW} y2={padT + plotH} stroke="#CBD5E1" />
-          <line x1={padL} y1={padT} x2={padL} y2={padT + plotH} stroke="#94A3B8" />
-          {areaD && <path d={areaD} fill="#DC2626" fillOpacity="0.16" />}
-          {pathD && <path d={pathD} fill="none" stroke="#DC2626" strokeWidth="2.2" />}
-
-          <text x={4} y={padT + 4} fill="#64748B" fontSize="9.5" fontFamily="JetBrains Mono">
-            0 cm
-          </text>
-          <text x={4} y={padT + plotH} fill="#DC2626" fontSize="9.5" fontFamily="JetBrains Mono">
-            -{safeDepth.toFixed(1)}
-          </text>
-          <text x={padL} y={H - 8} fill="#64748B" fontSize="9.5" fontFamily="JetBrains Mono">
-            -{Math.round(span / 2)} cm
-          </text>
-          <text
-            x={padL + plotW / 2}
-            y={H - 8}
-            textAnchor="middle"
-            fill="#172B4D"
-            fontSize="9.5"
-            fontFamily="JetBrains Mono"
-          >
-            0 ({axis.toUpperCase()} centerline)
-          </text>
-          <text
-            x={padL + plotW}
-            y={H - 8}
-            textAnchor="end"
-            fill="#64748B"
-            fontSize="9.5"
-            fontFamily="JetBrains Mono"
-          >
-            +{Math.round(span / 2)} cm
-          </text>
-        </svg>
-      </div>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-44 bg-[#F8FAFC] rounded border border-[#E2E8F0]">
+        <line x1={padL} y1={padT} x2={padL + plotW} y2={padT} stroke="#64748B" strokeDasharray="4 3" />
+        <line x1={padL} y1={padT + plotH * 0.5} x2={padL + plotW} y2={padT + plotH * 0.5} stroke="#E2E8F0" />
+        <line x1={padL} y1={padT + plotH} x2={padL + plotW} y2={padT + plotH} stroke="#CBD5E1" />
+        {areaD && <path d={areaD} fill="rgba(220, 38, 38, 0.14)" />}
+        {pathD && <path d={pathD} fill="none" stroke="#DC2626" strokeWidth={2.2} />}
+        <text x={6} y={padT + 4} className="fill-[#64748B] text-[9px] font-mono">
+          0
+        </text>
+        <text x={6} y={padT + plotH} className="fill-[#DC2626] text-[9px] font-mono">
+          {maxDepth.toFixed(zUnit === 'cm' ? 1 : 3)}
+        </text>
+        <text x={padL} y={H - 8} className="fill-[#64748B] text-[9px] font-mono">
+          {minPos.toFixed(1)} {xyUnit}
+        </text>
+        <text x={padL + plotW / 2 - 14} y={H - 8} className="fill-[#64748B] text-[9px] font-mono">
+          0 {xyUnit}
+        </text>
+        <text x={padL + plotW - 42} y={H - 8} className="fill-[#64748B] text-[9px] font-mono">
+          +{maxPos.toFixed(1)} {xyUnit}
+        </text>
+      </svg>
     </div>
   )
+}
+
+function severityBadgeClass(level: string | undefined): string {
+  if (level === 'critical') return 'bg-red-50 text-red-700 border-red-200'
+  if (level === 'high') return 'bg-orange-50 text-orange-700 border-orange-200'
+  if (level === 'moderate') return 'bg-amber-50 text-amber-800 border-amber-200'
+  if (level === 'low') return 'bg-emerald-50 text-emerald-700 border-emerald-200'
+  return 'bg-slate-100 text-slate-700 border-slate-200'
 }
 
 export default function PotholeIntelligence({
   selectedDetectionId,
   onSelectDetectionId,
   onOpenInMap,
-  selectedAreaId = 'ALL',
-  selectedSurveyId = 'ALL',
+  selectedAreaId = 'all',
+  selectedSurveyId = 'all',
   onChangeAreaId,
   onChangeSurveyId,
 }: PotholeIntelligenceProps) {
-  const [areas, setAreas] = useState<CorridorOption[]>([])
-  const [surveys, setSurveys] = useState<GisScopeSurveyOption[]>([])
   const [catalog, setCatalog] = useState<PotholeCatalogItem[]>([])
-  const [includeAllClasses, setIncludeAllClasses] = useState(false)
+  const [areaOptions, setAreaOptions] = useState<CorridorOption[]>([])
+  const [surveyOptions, setSurveyOptions] = useState<GisScopeSurveyOption[]>([])
   const [detail, setDetail] = useState<PotholeDetailResponse | null>(null)
   const [loadingDetail, setLoadingDetail] = useState(false)
-  const [imgViewMode, setImgViewMode] = useState<'bbox' | 'original'>('bbox')
+  const [imageTab, setImageTab] = useState<'sbs' | 'seg' | 'annotated' | 'original'>('sbs')
 
-  // Mode A: Simulation parameters
-  const [lengthCm, setLengthCm] = useState(65)
-  const [widthCm, setWidthCm] = useState(48)
-  const [maxDepthCm, setMaxDepthCm] = useState(8.5)
-  const [surfaceShape, setSurfaceShape] = useState<SurfaceShape>('elliptical')
-  const [profileType, setProfileType] = useState<ProfileType>('parabolic')
-  const [simResult, setSimResult] = useState<PotholeSimulationResponse | null>(null)
-  const [savingSim, setSavingSim] = useState(false)
-  const [simBanner, setSimBanner] = useState<string | null>(null)
+  // Calibrations
+  const [calibrations, setCalibrations] = useState<CameraCalibration[]>([])
+  const [activeCalibrationId, setActiveCalibrationId] = useState<string>('')
+  const [showCalibrationPanel, setShowCalibrationPanel] = useState(false)
+  const [calTab, setCalTab] = useState<'reference' | 'checkerboard' | 'manual'>('reference')
+  const [calSaving, setCalSaving] = useState(false)
+  const [calMessage, setCalMessage] = useState<string | null>(null)
+  const [calError, setCalError] = useState<string | null>(null)
 
-  // Mode B: Experimental Depth
-  const [depthModel, setDepthModel] = useState<'depth_anything_v2_small' | 'midas_small'>(
+  // Calibration form states
+  const [refName, setRefName] = useState('A4 Road Reference Target')
+  const [refWidthCm, setRefWidthCm] = useState(29.7)
+  const [refPixelWidth, setRefPixelWidth] = useState(148)
+  const [refDepthScaleCm, setRefDepthScaleCm] = useState<string>('')
+
+  const [cbName, setCbName] = useState('Dashcam 9x6 Checkerboard')
+  const [cbCols, setCbCols] = useState(9)
+  const [cbRows, setCbRows] = useState(6)
+  const [cbSquareCm, setCbSquareCm] = useState(2.5)
+  const [cbFiles, setCbFiles] = useState<File[]>([])
+
+  const [manName, setManName] = useState('Manual Dashcam Profile')
+  const [manFx, setManFx] = useState(950)
+  const [manFy, setManFy] = useState(950)
+  const [manCx, setManCx] = useState(640)
+  const [manCy, setManCy] = useState(360)
+  const [manCmPerPx, setManCmPerPx] = useState<string>('')
+  const [manDepthScaleCm, setManDepthScaleCm] = useState<string>('')
+
+  // Reconstruction state (for survey detection OR direct upload)
+  const [preferredModel, setPreferredModel] = useState<'depth_anything_v2_small' | 'midas_small'>(
     'depth_anything_v2_small'
   )
-  const [runningDepth, setRunningDepth] = useState(false)
-  const [latestDepthResult, setLatestDepthResult] = useState<PotholeDepthResult | null>(null)
+  const [reconLoading, setReconLoading] = useState(false)
+  const [reconError, setReconError] = useState<string | null>(null)
+  const [reconData, setReconData] = useState<PotholeReconstructResponse | null>(null)
 
+  // Direct image upload state
+  const [uploadLoading, setUploadLoading] = useState(false)
+  const [uploadError, setUploadError] = useState<string | null>(null)
+  const [uploadResult, setUploadResult] = useState<PotholeUploadAnalyzeResponse | null>(null)
+  const uploadInputRef = useRef<HTMLInputElement>(null)
+
+  const refreshCalibrations = async () => {
+    try {
+      const res = await getCalibrations()
+      setCalibrations(res.items || [])
+    } catch {
+      // keep existing
+    }
+  }
+
+  // Load area/survey scopes + calibrations
   useEffect(() => {
     getFieldGisScope({
       corridor_id: selectedAreaId,
       inspection_id: selectedSurveyId,
     })
-      .then((res) => {
-        setAreas(res.areas)
-        setSurveys(res.surveys)
+      .then((scope) => {
+        setAreaOptions(scope.areas || [])
+        setSurveyOptions(scope.surveys || [])
       })
       .catch(() => {})
+    refreshCalibrations()
   }, [selectedAreaId, selectedSurveyId])
 
+  // Load pothole catalog
   useEffect(() => {
     getPotholeCatalog({
-      class_name: includeAllClasses ? 'all' : 'pothole',
-      corridor_id: selectedAreaId !== 'ALL' ? selectedAreaId : undefined,
-      inspection_id: selectedSurveyId !== 'ALL' ? selectedSurveyId : undefined,
-      limit: 250,
-    })
-      .then((res) => {
-        setCatalog(res.items)
-        if (
-          res.items.length > 0 &&
-          (!selectedDetectionId || !res.items.some((i) => i.detection_id === selectedDetectionId))
-        ) {
-          onSelectDetectionId(res.items[0].detection_id)
+      corridor_id: selectedAreaId !== 'all' ? selectedAreaId : undefined,
+      inspection_id: selectedSurveyId !== 'all' ? selectedSurveyId : undefined,
+      limit: 200,
+    }).then((res) => {
+      const items = res.items || []
+      setCatalog(items)
+      const currentValid = selectedDetectionId && items.some((it) => it.detection_id === selectedDetectionId)
+      if (!currentValid) {
+        const firstPothole = items.find((it) => it.class_name === 'pothole') || items[0]
+        if (firstPothole) {
+          onSelectDetectionId(firstPothole.detection_id)
+        } else {
+          onSelectDetectionId(null)
         }
-      })
-      .catch(() => {})
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [includeAllClasses, selectedAreaId, selectedSurveyId])
+      }
+    })
+  }, [selectedDetectionId, selectedAreaId, selectedSurveyId, onSelectDetectionId])
 
-  const activeId = selectedDetectionId || catalog[0]?.detection_id || null
-
+  // Fetch detection detail & automatically run/restore 3D reconstruction
   useEffect(() => {
-    if (!activeId) return
+    if (!selectedDetectionId) {
+      setDetail(null)
+      return
+    }
     let cancelled = false
     setLoadingDetail(true)
-    setSimBanner(null)
-    getPotholeDetail(activeId)
+    setReconError(null)
+    getPotholeDetail(selectedDetectionId)
       .then((res) => {
-        if (!cancelled) {
-          setDetail(res)
-          setLatestDepthResult(res.depth_estimation_results[0] ?? null)
-          setLoadingDetail(false)
+        if (cancelled) return
+        setDetail(res)
+        if (res.calibrations) {
+          setCalibrations(res.calibrations)
         }
+        // Clear stale upload override when user picks a survey detection
+        setUploadResult(null)
+        setReconData(null)
       })
-      .catch(() => {
+      .finally(() => {
         if (!cancelled) setLoadingDetail(false)
       })
     return () => {
       cancelled = true
     }
-  }, [activeId])
+  }, [selectedDetectionId])
 
-  // Live preview of 3D mesh & numerical volume whenever controls change
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      simulatePothole({
-        detection_id: activeId,
-        source_type: detail?.detection.source_type ?? 'manual',
-        length_cm: lengthCm,
-        width_cm: widthCm,
-        max_depth_cm: maxDepthCm,
-        surface_shape: surfaceShape,
-        profile_type: profileType,
-        grid_resolution: 49,
-        save: false,
-      })
-        .then((res) => setSimResult(res))
-        .catch(() => {})
-    }, 120)
-    return () => window.clearTimeout(timer)
-  }, [activeId, detail?.detection.source_type, lengthCm, widthCm, maxDepthCm, surfaceShape, profileType])
-
-  const handleSaveSimulation = async () => {
-    setSavingSim(true)
-    setSimBanner(null)
+  const handleRunReconstruction = async () => {
+    if (!selectedDetectionId) return
+    setReconLoading(true)
+    setReconError(null)
     try {
-      const saved = await simulatePothole({
-        detection_id: activeId,
-        source_type: detail?.detection.source_type ?? 'manual',
-        length_cm: lengthCm,
-        width_cm: widthCm,
-        max_depth_cm: maxDepthCm,
-        surface_shape: surfaceShape,
-        profile_type: profileType,
-        grid_resolution: 49,
-        save: true,
+      const res = await reconstructPothole(selectedDetectionId, {
+        preferred_model: preferredModel,
+        calibration_id: activeCalibrationId || null,
+        mesh_resolution: 44,
       })
-      setSimResult(saved)
-      setSimBanner(`Saved simulated record ${saved.simulation_id} to SQLite database.`)
-      if (activeId) {
-        const refreshed = await getPotholeDetail(activeId)
-        setDetail(refreshed)
-      }
+      setReconData(res)
+      setUploadResult(null)
+      setImageTab('sbs')
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        '3D reconstruction failed for this detection.'
+      setReconError(msg)
     } finally {
-      setSavingSim(false)
+      setReconLoading(false)
     }
   }
 
-  const handleRunExperimentalDepth = async () => {
-    if (!activeId) return
-    setRunningDepth(true)
+  const handleUploadImage = async (file: File) => {
+    setUploadLoading(true)
+    setUploadError(null)
     try {
-      const res = await estimatePotholeDepth(activeId, depthModel)
-      setLatestDepthResult(res)
-      const refreshed = await getPotholeDetail(activeId)
-      setDetail(refreshed)
+      const res = await uploadAndAnalyzePothole({
+        image: file,
+        preferredModel,
+        calibrationId: activeCalibrationId || null,
+        meshResolution: 44,
+      })
+      setUploadResult(res)
+      setReconData(null)
+      setImageTab(res.side_by_side_url ? 'sbs' : 'annotated')
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        'Failed to analyze uploaded road image.'
+      setUploadError(msg)
     } finally {
-      setRunningDepth(false)
+      setUploadLoading(false)
     }
   }
 
-  const det = detail?.detection
-  const seg = detail?.segment
-  const maintenance = simResult?.maintenance ?? detail?.maintenance
+  const handleSaveReferenceCalibration = async () => {
+    setCalSaving(true)
+    setCalError(null)
+    setCalMessage(null)
+    try {
+      const created = await calibrateReferenceMarker({
+        name: refName,
+        ref_width_cm: refWidthCm,
+        ref_pixel_width: refPixelWidth,
+        depth_scale_cm: refDepthScaleCm ? Number(refDepthScaleCm) : null,
+      })
+      await refreshCalibrations()
+      setActiveCalibrationId(created.calibration_id)
+      setCalMessage(`Saved reference calibration "${created.name}" (${created.cm_per_px} cm/px).`)
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        'Reference marker calibration failed.'
+      setCalError(msg)
+    } finally {
+      setCalSaving(false)
+    }
+  }
 
-  const bboxPct = useMemo(() => {
-    if (!det || det.x_min == null || det.y_min == null || det.x_max == null || det.y_max == null) {
-      return null
+  const handleSaveCheckerboardCalibration = async () => {
+    if (!cbFiles.length) {
+      setCalError('Select one or more checkerboard images first.')
+      return
     }
-    const { x_min: x1, y_min: y1, x_max: x2, y_max: y2 } = det
-    const w = det.image_width || 1280
-    const h = det.image_height || 720
-    return {
-      left: (x1 / w) * 100,
-      top: (y1 / h) * 100,
-      width: ((x2 - x1) / w) * 100,
-      height: ((y2 - y1) / h) * 100,
+    setCalSaving(true)
+    setCalError(null)
+    setCalMessage(null)
+    try {
+      const created = await calibrateCheckerboard({
+        name: cbName,
+        cols: cbCols,
+        rows: cbRows,
+        squareSizeCm: cbSquareCm,
+        files: cbFiles,
+      })
+      await refreshCalibrations()
+      setActiveCalibrationId(created.calibration_id)
+      setCalMessage(
+        `Checkerboard calibrated (${created.reprojection_error_px} px RMS).`
+      )
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        'Checkerboard calibration failed.'
+      setCalError(msg)
+    } finally {
+      setCalSaving(false)
     }
-  }, [det])
+  }
+
+  const handleSaveManualCalibration = async () => {
+    setCalSaving(true)
+    setCalError(null)
+    setCalMessage(null)
+    try {
+      const created = await calibrateManual({
+        name: manName,
+        fx: manFx,
+        fy: manFy,
+        cx: manCx,
+        cy: manCy,
+        cm_per_px: manCmPerPx ? Number(manCmPerPx) : null,
+        depth_scale_cm: manDepthScaleCm ? Number(manDepthScaleCm) : null,
+      })
+      await refreshCalibrations()
+      setActiveCalibrationId(created.calibration_id)
+      setCalMessage(`Saved manual calibration "${created.name}".`)
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        'Manual calibration failed.'
+      setCalError(msg)
+    } finally {
+      setCalSaving(false)
+    }
+  }
+
+  const handleDeleteCalibration = async (id: string) => {
+    try {
+      await deleteCalibration(id)
+      if (activeCalibrationId === id) setActiveCalibrationId('')
+      await refreshCalibrations()
+    } catch {
+      // ignore
+    }
+  }
+
+  const activeCalibration = useMemo(
+    () => calibrations.find((c) => c.calibration_id === activeCalibrationId) || null,
+    [calibrations, activeCalibrationId]
+  )
+
+  const activeRecon: PotholeReconstructionResult | null =
+    uploadResult?.reconstruction || reconData?.reconstruction || null
+  const activeSeverity: PotholeSeverityAssessment | null =
+    uploadResult?.severity || reconData?.severity || null
+
+  const activeSbsUrl = uploadResult?.side_by_side_url || reconData?.side_by_side_url || null
+  const activeSegUrl = uploadResult?.seg_overlay_url || reconData?.seg_overlay_url || null
+  const activeAnnotatedUrl =
+    uploadResult?.yolo.annotated_image_url || detail?.detection.annotated_url || null
+  const activeOriginalUrl =
+    uploadResult?.image_url || detail?.detection.original_url || null
+
+  const displayedImageUrl =
+    imageTab === 'sbs'
+      ? activeSbsUrl || activeAnnotatedUrl || activeOriginalUrl
+      : imageTab === 'seg'
+        ? activeSegUrl || activeAnnotatedUrl
+        : imageTab === 'annotated'
+          ? activeAnnotatedUrl || activeOriginalUrl
+          : activeOriginalUrl || activeAnnotatedUrl
+
+  const activeClassName =
+    uploadResult?.selected_detection?.class_name || detail?.detection.class_name || 'pothole'
+  const activeConfidence =
+    uploadResult?.selected_detection?.confidence ?? detail?.detection.confidence ?? null
+  const activeBbox =
+    uploadResult?.selected_detection?.bbox ||
+    (detail?.detection &&
+    detail.detection.x_min !== null &&
+    detail.detection.y_min !== null &&
+    detail.detection.x_max !== null &&
+    detail.detection.y_max !== null
+      ? {
+          x_min: detail.detection.x_min,
+          y_min: detail.detection.y_min,
+          x_max: detail.detection.x_max,
+          y_max: detail.detection.y_max,
+        }
+      : null)
+
+  const geom = activeRecon?.geometry
+  const maxGridDepth =
+    geom?.z_unit === 'cm' ? geom.max_depth_cm ?? 0.05 : geom?.max_rel_depth ?? 0.05
+  const spanX =
+    geom?.xy_unit === 'cm' && geom.length_cm !== null ? geom.length_cm : geom?.span_x_px ?? 100
+  const spanY =
+    geom?.xy_unit === 'cm' && geom.width_cm !== null ? geom.width_cm : geom?.span_y_px ?? 80
 
   return (
-    <div className="flex flex-col w-full bg-[#F5F7FA] min-h-full">
-      {/* Header + Detection Selector */}
-      <div className="px-6 pt-6 pb-4 border-b border-[#E2E8F0] bg-white flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2 font-mono text-[11px] mb-1">
-            <span className="text-[#0891B2] uppercase font-bold tracking-wider">
-              3D Cavity Modelling &amp; Volume Simulation
-            </span>
-            <span className="text-[#CBD5E1]">•</span>
-            <span className="text-[#92400E] bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded font-semibold">
-              Monocular RGB (No LiDAR / Depth Sensor)
-            </span>
+    <div className="p-4 lg:p-6 flex flex-col gap-5">
+      {/* Header & Selection Bar */}
+      <div className="bg-white border border-[#E2E8F0] rounded-lg p-4 flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Box className="w-4 h-4 text-[#2563EB]" />
+              <h1 className="text-base font-bold text-[#172B4D]">
+                Pothole Intelligence — Monocular 3D Reconstruction & Severity Workspace
+              </h1>
+            </div>
+            <p className="text-xs text-[#64748B] mt-0.5">
+              Real-image YOLOv8s detection, GrabCut segmentation, Depth Anything V2 Small surface
+              reconstruction, OpenCV camera calibration, and geometry-based severity grading.
+            </p>
           </div>
-          <h1 className="text-2xl font-bold text-[#172B4D] tracking-tight m-0">
-            Pothole Intelligence Workspace
-          </h1>
-          <p className="text-xs text-[#64748B] m-0 mt-0.5">
-            Inspect YOLOv8s detections, configure parametric 3D cavity meshes, run numerical
-            volume integration, and evaluate optional relative monocular depth.
-          </p>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={uploadInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/jpg,image/webp"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (f) handleUploadImage(f)
+                e.currentTarget.value = ''
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => uploadInputRef.current?.click()}
+              disabled={uploadLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#0891B2] hover:bg-cyan-700 disabled:opacity-60 text-white text-xs font-semibold"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              {uploadLoading ? 'Analyzing Image...' : 'Upload Road Image'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowCalibrationPanel((v) => !v)}
+              className={cx(
+                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded border text-xs font-semibold',
+                activeCalibration?.metric_scale_validated
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                  : 'bg-white border-[#CBD5E1] text-[#172B4D] hover:bg-slate-50'
+              )}
+            >
+              <Camera className="w-3.5 h-3.5" />
+              {activeCalibration
+                ? `Calibrated: ${activeCalibration.name}`
+                : 'Camera Calibration'}
+            </button>
+
+            {detail?.detection && !uploadResult && (
+              <button
+                type="button"
+                onClick={() => onOpenInMap(detail.detection.detection_id)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#2563EB] bg-blue-50 text-[#2563EB] hover:bg-blue-100 text-xs font-semibold"
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                Open in GIS Map
+              </button>
+            )}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        {/* Area / Survey / Detection Filter Row */}
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#E2E8F0]">
           <select
-            aria-label="Filter potholes by area"
             value={selectedAreaId}
             onChange={(e) => {
               onChangeAreaId?.(e.target.value)
-              onChangeSurveyId?.('ALL')
+              onChangeSurveyId?.('all')
             }}
-            className="h-9 px-2.5 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] text-xs font-medium text-[#172B4D]"
+            className="text-xs bg-[#F8FAFC] border border-[#CBD5E1] rounded px-2.5 py-1.5 text-[#172B4D] font-medium"
           >
-            <option value="ALL">All Areas</option>
-            {areas.map((a) => (
-              <option key={a.corridor_id} value={a.corridor_id}>
-                {a.name}
+            <option value="all">All Survey Areas</option>
+            {areaOptions.map((area) => (
+              <option key={area.corridor_id} value={area.corridor_id}>
+                {area.name}
               </option>
             ))}
           </select>
 
           <select
-            aria-label="Filter potholes by survey"
             value={selectedSurveyId}
             onChange={(e) => onChangeSurveyId?.(e.target.value)}
-            className="h-9 px-2.5 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] text-xs font-medium text-[#172B4D] max-w-[210px]"
+            className="text-xs bg-[#F8FAFC] border border-[#CBD5E1] rounded px-2.5 py-1.5 text-[#172B4D] font-medium max-w-[220px]"
           >
-            <option value="ALL">All Surveys</option>
-            {surveys.map((s) => (
-              <option key={s.inspection_id} value={s.inspection_id}>
-                {s.name}
+            <option value="all">All Surveys</option>
+            {surveyOptions.map((sv) => (
+              <option key={sv.inspection_id} value={sv.inspection_id}>
+                {sv.name} ({sv.total_detections})
               </option>
             ))}
           </select>
 
-          <label className="flex items-center gap-1.5 text-xs text-[#64748B] cursor-pointer mr-1">
-            <input
-              type="checkbox"
-              checked={includeAllClasses}
-              onChange={(e) => setIncludeAllClasses(e.target.checked)}
-              className="accent-[#2563EB]"
-            />
-            <span>Show all classes</span>
-          </label>
-
           <select
-            aria-label="Select pothole detection"
-            value={activeId ?? ''}
+            value={selectedDetectionId || ''}
             onChange={(e) => onSelectDetectionId(e.target.value || null)}
-            className="h-9 px-3 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] font-mono text-xs text-[#172B4D] min-w-[260px] focus:border-[#2563EB] focus:outline-none"
+            className="text-xs font-mono bg-[#F8FAFC] border border-[#CBD5E1] rounded px-2.5 py-1.5 text-[#172B4D] min-w-[260px]"
           >
             {catalog.map((item) => (
               <option key={item.detection_id} value={item.detection_id}>
-                {item.detection_id} • {item.class_name} ({item.confidence != null ? `${Math.round(item.confidence * 100)}%` : '—'})
-                {item.source_type === 'inspection' ? ' [Uploaded]' : ''}
+                {item.detection_id} • {formatClassLabel(item.class_name)} (
+                {((item.confidence ?? 0) * 100).toFixed(1)}%)
               </option>
             ))}
           </select>
 
-          {det && (
-            <button
-              type="button"
-              onClick={() => onOpenInMap(det.detection_id)}
-              className="h-9 px-3 rounded-md border border-[#E2E8F0] bg-white hover:bg-[#F8FAFC] text-xs font-semibold text-[#2563EB] flex items-center gap-1.5"
-            >
-              <MapPin className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Locate on Map</span>
-            </button>
-          )}
+          <select
+            value={activeCalibrationId}
+            onChange={(e) => setActiveCalibrationId(e.target.value)}
+            className="text-xs bg-[#F8FAFC] border border-[#CBD5E1] rounded px-2.5 py-1.5 text-[#172B4D]"
+          >
+            <option value="">Uncalibrated Monocular RGB (Relative Only)</option>
+            {calibrations.map((c) => (
+              <option key={c.calibration_id} value={c.calibration_id}>
+                {c.name} ({c.metric_scale_validated ? 'Metric Scale' : 'Intrinsics Only'})
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={preferredModel}
+            onChange={(e) =>
+              setPreferredModel(e.target.value as 'depth_anything_v2_small' | 'midas_small')
+            }
+            className="text-xs bg-[#F8FAFC] border border-[#CBD5E1] rounded px-2.5 py-1.5 text-[#172B4D]"
+          >
+            <option value="depth_anything_v2_small">Depth Anything V2 Small (Offline)</option>
+            <option value="midas_small">MiDaS Small</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={handleRunReconstruction}
+            disabled={reconLoading || !selectedDetectionId}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#2563EB] hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold"
+          >
+            <Cpu className="w-3.5 h-3.5" />
+            {reconLoading ? 'Reconstructing 3D...' : 'Run 3D Reconstruction'}
+          </button>
         </div>
+
+        {(uploadError || reconError) && (
+          <div className="p-2.5 rounded border border-red-200 bg-red-50 text-xs text-red-700 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{uploadError || reconError}</span>
+          </div>
+        )}
       </div>
 
-      <div className="p-6 flex flex-col gap-6 max-w-[1600px] w-full mx-auto">
-        {loadingDetail && !det ? (
-          <div className="bg-white border border-[#E2E8F0] rounded-lg p-6 text-xs text-[#64748B]">
-            Loading pothole detection evidence...
+      {/* Expandable OpenCV Camera Calibration Panel */}
+      {showCalibrationPanel && (
+        <div className="bg-white border border-[#E2E8F0] rounded-lg p-4 flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-2">
+            <div className="flex items-center gap-2">
+              <Ruler className="w-4 h-4 text-[#2563EB]" />
+              <h2 className="text-sm font-bold text-[#172B4D]">
+                OpenCV Camera & Metric Scale Calibration
+              </h2>
+            </div>
+            <div className="flex items-center bg-[#F1F5F9] p-0.5 rounded border border-[#E2E8F0] text-xs">
+              {(
+                [
+                  ['reference', 'Reference Marker'],
+                  ['checkerboard', 'Checkerboard Intrinsics'],
+                  ['manual', 'Manual Intrinsics'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setCalTab(id)}
+                  className={cx(
+                    'px-2.5 py-1 rounded font-medium',
+                    calTab === id ? 'bg-white text-[#2563EB] shadow-sm' : 'text-[#64748B]'
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
-        ) : det ? (
-          <>
-            {/* Row 1: Original Road Image + YOLO Evidence & Limitations */}
-            <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-              <section className="xl:col-span-7 bg-white border border-[#E2E8F0] rounded-lg p-5 flex flex-col gap-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-base font-bold text-[#172B4D] m-0">
-                      Source Road Frame &amp; YOLOv8s Detection
-                    </h2>
-                    <span className="font-mono text-[11px] text-[#64748B]">
-                      {det.detection_id} • {det.model_version} • {det.image_width ?? 1280}×
-                      {det.image_height ?? 720}
-                    </span>
-                  </div>
 
-                  <div className="flex items-center bg-[#F1F5F9] p-0.5 rounded border border-[#E2E8F0] text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setImgViewMode('bbox')}
-                      className={cx(
-                        'px-2.5 py-1 rounded',
-                        imgViewMode === 'bbox'
-                          ? 'bg-white text-[#2563EB] font-semibold shadow-sm'
-                          : 'text-[#64748B]'
-                      )}
-                    >
-                      BBox Overlay
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setImgViewMode('original')}
-                      className={cx(
-                        'px-2.5 py-1 rounded',
-                        imgViewMode === 'original'
-                          ? 'bg-white text-[#2563EB] font-semibold shadow-sm'
-                          : 'text-[#64748B]'
-                      )}
-                    >
-                      Clean Original
-                    </button>
-                  </div>
-                </div>
-
-                <div className="relative rounded-lg overflow-hidden border border-[#E2E8F0] bg-slate-950 aspect-video">
-                  {det.original_url && (
-                    <img
-                      src={det.original_url}
-                      alt={`Road frame for ${det.detection_id}`}
-                      className="w-full h-full object-contain block"
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-7 flex flex-col gap-3">
+              {calTab === 'reference' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="sm:col-span-2">
+                    <label className="text-[#64748B] font-medium block mb-1">Profile Name</label>
+                    <input
+                      type="text"
+                      value={refName}
+                      onChange={(e) => setRefName(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded"
                     />
-                  )}
-                  {imgViewMode === 'bbox' && bboxPct && (
-                    <div
-                      className="absolute border-2 pointer-events-none"
-                      style={{
-                        left: `${bboxPct.left}%`,
-                        top: `${bboxPct.top}%`,
-                        width: `${bboxPct.width}%`,
-                        height: `${bboxPct.height}%`,
-                        borderColor: classColor(det.class_name).hex,
-                        backgroundColor: `${classColor(det.class_name).hex}22`,
-                      }}
-                    >
-                      <span
-                        className="absolute -top-5 left-0 px-1.5 py-0.5 rounded-sm font-mono text-[10px] font-bold text-white whitespace-nowrap"
-                        style={{ backgroundColor: classColor(det.class_name).hex }}
-                      >
-                        {formatClassLabel(det.class_name)}{' '}
-                        {det.confidence != null ? `${(det.confidence * 100).toFixed(1)}%` : ''}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              </section>
-
-              <section className="xl:col-span-5 bg-white border border-[#E2E8F0] rounded-lg p-5 flex flex-col gap-4">
-                <div className="flex items-start justify-between border-b border-[#E2E8F0] pb-3">
+                  </div>
                   <div>
-                    <span className="font-mono text-[10px] uppercase font-bold text-[#DC2626]">
-                      Measured Telemetry &amp; Limitations
-                    </span>
-                    <h2 className="text-base font-bold text-[#172B4D] m-0 mt-0.5">
-                      {formatClassLabel(det.class_name)}
-                    </h2>
+                    <label className="text-[#64748B] font-medium block mb-1">
+                      Reference Width (cm)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={refWidthCm}
+                      onChange={(e) => setRefWidthCm(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded font-mono"
+                    />
                   </div>
-                  <span className="font-mono text-lg font-bold text-[#2563EB]">
-                    {det.confidence != null ? `${(det.confidence * 100).toFixed(1)}%` : '—'}
-                  </span>
+                  <div>
+                    <label className="text-[#64748B] font-medium block mb-1">
+                      Measured Pixel Width (px)
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      value={refPixelWidth}
+                      onChange={(e) => setRefPixelWidth(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded font-mono"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="text-[#64748B] font-medium block mb-1">
+                      Optional Vertical Depth Scale (cm per unit rel-depth)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      placeholder="Leave blank unless calibrated against physical depth gauge"
+                      value={refDepthScaleCm}
+                      onChange={(e) => setRefDepthScaleCm(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded font-mono"
+                    />
+                  </div>
+                  <div className="sm:col-span-2 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleSaveReferenceCalibration}
+                      disabled={calSaving}
+                      className="px-3 py-1.5 rounded bg-[#2563EB] text-white font-semibold"
+                    >
+                      {calSaving ? 'Saving...' : 'Compute & Save Reference Scale'}
+                    </button>
+                  </div>
                 </div>
+              )}
 
-                <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg p-3.5 text-xs flex flex-col gap-2 font-mono">
-                  <div className="flex justify-between">
-                    <span className="font-sans text-[#64748B]">BBox Extent (Image %)</span>
-                    <span className="font-semibold text-[#172B4D]">
-                      {det.area_ratio != null ? `${(det.area_ratio * 100).toFixed(3)}%` : '—'}
-                    </span>
+              {calTab === 'checkerboard' && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div className="sm:col-span-3">
+                    <label className="text-[#64748B] font-medium block mb-1">Profile Name</label>
+                    <input
+                      type="text"
+                      value={cbName}
+                      onChange={(e) => setCbName(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded"
+                    />
                   </div>
-                  <div className="flex justify-between">
-                    <span className="font-sans text-[#64748B]">GPS Coordinates</span>
-                    <span className="font-semibold text-[#172B4D]">
-                      {det.gps_tagged && det.lat != null && det.lon != null
-                        ? `${det.lat.toFixed(6)}, ${det.lon.toFixed(6)}`
-                        : 'Not geotagged'}
-                    </span>
+                  <div>
+                    <label className="text-[#64748B] font-medium block mb-1">Inner Cols</label>
+                    <input
+                      type="number"
+                      value={cbCols}
+                      onChange={(e) => setCbCols(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded font-mono"
+                    />
                   </div>
-                  <div className="flex justify-between">
-                    <span className="font-sans text-[#64748B]">Road Segment</span>
-                    <span className="font-semibold text-[#0891B2]">
-                      {det.segment_id ?? 'Unmatched'}
-                      {seg?.band ? ` (${bandStyle(seg.band).label})` : ''}
-                    </span>
+                  <div>
+                    <label className="text-[#64748B] font-medium block mb-1">Inner Rows</label>
+                    <input
+                      type="number"
+                      value={cbRows}
+                      onChange={(e) => setCbRows(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded font-mono"
+                    />
                   </div>
-                  <div className="flex justify-between">
-                    <span className="font-sans text-[#64748B]">Timestamp</span>
-                    <span className="text-[#172B4D]">{formatUtcToIst(det.captured_at)}</span>
+                  <div>
+                    <label className="text-[#64748B] font-medium block mb-1">Square (cm)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={cbSquareCm}
+                      onChange={(e) => setCbSquareCm(Number(e.target.value))}
+                      className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded font-mono"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="text-[#64748B] font-medium block mb-1">
+                      Checkerboard Images (PNG/JPG)
+                    </label>
+                    <input
+                      type="file"
+                      multiple
+                      accept="image/*"
+                      onChange={(e) => setCbFiles(Array.from(e.target.files || []))}
+                      className="w-full text-xs"
+                    />
+                  </div>
+                  <div className="sm:col-span-3 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleSaveCheckerboardCalibration}
+                      disabled={calSaving}
+                      className="px-3 py-1.5 rounded bg-[#2563EB] text-white font-semibold"
+                    >
+                      {calSaving ? 'Calibrating...' : 'Run OpenCV Checkerboard Calibration'}
+                    </button>
                   </div>
                 </div>
+              )}
 
-                <div className="p-3.5 bg-[#FFFBEB] border border-[#FDE68A] rounded-lg flex items-start gap-2.5">
-                  <ShieldAlert className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" aria-hidden="true" />
-                  <div className="text-[11px] text-[#92400E] leading-relaxed">
-                    <strong>Confidence &amp; Sensor Limitation:</strong>{' '}
-                    {detail.measurement_status.confidence_and_limitations}
+              {calTab === 'manual' && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                  <div className="col-span-2 sm:col-span-4">
+                    <label className="text-[#64748B] font-medium block mb-1">Profile Name</label>
+                    <input
+                      type="text"
+                      value={manName}
+                      onChange={(e) => setManName(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[#64748B] font-medium block mb-1">fx</label>
+                    <input
+                      type="number"
+                      value={manFx}
+                      onChange={(e) => setManFx(Number(e.target.value))}
+                      className="w-full px-2 py-1 border border-[#CBD5E1] rounded font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[#64748B] font-medium block mb-1">fy</label>
+                    <input
+                      type="number"
+                      value={manFy}
+                      onChange={(e) => setManFy(Number(e.target.value))}
+                      className="w-full px-2 py-1 border border-[#CBD5E1] rounded font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[#64748B] font-medium block mb-1">cx</label>
+                    <input
+                      type="number"
+                      value={manCx}
+                      onChange={(e) => setManCx(Number(e.target.value))}
+                      className="w-full px-2 py-1 border border-[#CBD5E1] rounded font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[#64748B] font-medium block mb-1">cy</label>
+                    <input
+                      type="number"
+                      value={manCy}
+                      onChange={(e) => setManCy(Number(e.target.value))}
+                      className="w-full px-2 py-1 border border-[#CBD5E1] rounded font-mono"
+                    />
+                  </div>
+                  <div className="col-span-2">
+                    <label className="text-[#64748B] font-medium block mb-1">
+                      cm / px (optional)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.001"
+                      value={manCmPerPx}
+                      onChange={(e) => setManCmPerPx(e.target.value)}
+                      className="w-full px-2 py-1 border border-[#CBD5E1] rounded font-mono"
+                    />
+                  </div>
+                  <div className="col-span-2">
+                    <label className="text-[#64748B] font-medium block mb-1">
+                      Depth scale cm (optional)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={manDepthScaleCm}
+                      onChange={(e) => setManDepthScaleCm(e.target.value)}
+                      className="w-full px-2 py-1 border border-[#CBD5E1] rounded font-mono"
+                    />
+                  </div>
+                  <div className="col-span-2 sm:col-span-4 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleSaveManualCalibration}
+                      disabled={calSaving}
+                      className="px-3 py-1.5 rounded bg-[#2563EB] text-white font-semibold"
+                    >
+                      {calSaving ? 'Saving...' : 'Save Manual Calibration'}
+                    </button>
                   </div>
                 </div>
+              )}
 
-                <div className="bg-slate-50 border border-[#E2E8F0] rounded-lg p-3.5 text-xs">
-                  <span className="font-semibold text-[#172B4D] block mb-1">
-                    Active Volume Status
-                  </span>
-                  <div className="font-mono text-[#92400E] font-bold">
-                    {simResult?.status_label ?? 'SIMULATED – USER-DEFINED DIMENSIONS'}
-                  </div>
-                  <p className="text-[11px] text-[#64748B] m-0 mt-1">
-                    {simResult?.methodology ??
-                      'Configure length, width, depth, and profile below to integrate volume.'}
-                  </p>
+              {calMessage && (
+                <div className="p-2 rounded bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+                  {calMessage}
                 </div>
-              </section>
+              )}
+              {calError && (
+                <div className="p-2 rounded bg-red-50 border border-red-200 text-xs text-red-700">
+                  {calError}
+                </div>
+              )}
             </div>
 
-            {/* Row 2: Mode A — Interactive 3D Pothole Simulation & Numerical Integration */}
-            <section className="bg-white border border-[#E2E8F0] rounded-lg p-5 flex flex-col gap-5">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] pb-3">
-                <div className="flex items-center gap-2.5">
-                  <Box className="w-5 h-5 text-[#2563EB]" aria-hidden="true" />
-                  <div>
-                    <h2 className="text-base font-bold text-[#172B4D] m-0">
-                      Mode A: Interactive 3D Cavity Simulation &amp; Numerical Volume Integration
-                    </h2>
-                    <p className="text-xs text-[#64748B] m-0">
-                      Adjust cavity geometry parameters and compute surface integration in real
-                      time.
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <span className="px-2.5 py-1 rounded bg-amber-50 border border-amber-300 font-mono text-[11px] font-bold text-[#92400E]">
-                    SIMULATED – USER-DEFINED DIMENSIONS
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleSaveSimulation}
-                    disabled={savingSim}
-                    className="px-3.5 py-1.5 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
-                  >
-                    <Save className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{savingSim ? 'Saving...' : 'Save Simulation'}</span>
-                  </button>
-                </div>
-              </div>
-
-              {simBanner && (
-                <div className="px-3.5 py-2 rounded bg-emerald-50 border border-emerald-200 text-xs font-mono text-[#166534]">
-                  {simBanner}
-                </div>
-              )}
-
-              {/* Simulation Controls + Metrics */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                <div className="lg:col-span-4 bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg p-4 flex flex-col gap-3.5 text-xs">
-                  <div className="flex items-center gap-1.5 font-semibold text-[#172B4D]">
-                    <Sliders className="w-4 h-4 text-[#2563EB]" aria-hidden="true" />
-                    <span>User-Defined Cavity Parameters</span>
-                  </div>
-
-                  <div>
-                    <div className="flex justify-between mb-1">
-                      <label htmlFor="sim-len" className="text-[#434655] font-medium">
-                        Length (Longitudinal cm)
-                      </label>
-                      <span className="font-mono font-bold text-[#172B4D]">{lengthCm} cm</span>
-                    </div>
-                    <input
-                      id="sim-len"
-                      type="range"
-                      min={15}
-                      max={250}
-                      step={1}
-                      value={lengthCm}
-                      onChange={(e) => setLengthCm(Number(e.target.value))}
-                      className="w-full accent-[#2563EB]"
-                    />
-                  </div>
-
-                  <div>
-                    <div className="flex justify-between mb-1">
-                      <label htmlFor="sim-wid" className="text-[#434655] font-medium">
-                        Width (Transverse cm)
-                      </label>
-                      <span className="font-mono font-bold text-[#172B4D]">{widthCm} cm</span>
-                    </div>
-                    <input
-                      id="sim-wid"
-                      type="range"
-                      min={15}
-                      max={250}
-                      step={1}
-                      value={widthCm}
-                      onChange={(e) => setWidthCm(Number(e.target.value))}
-                      className="w-full accent-[#2563EB]"
-                    />
-                  </div>
-
-                  <div>
-                    <div className="flex justify-between mb-1">
-                      <label htmlFor="sim-dep" className="text-[#434655] font-medium">
-                        Maximum Depth (cm)
-                      </label>
-                      <span className="font-mono font-bold text-[#DC2626]">{maxDepthCm} cm</span>
-                    </div>
-                    <input
-                      id="sim-dep"
-                      type="range"
-                      min={1}
-                      max={40}
-                      step={0.5}
-                      value={maxDepthCm}
-                      onChange={(e) => setMaxDepthCm(Number(e.target.value))}
-                      className="w-full accent-[#DC2626]"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3 pt-1">
-                    <div>
-                      <label
-                        htmlFor="sim-shape"
-                        className="block text-[10px] font-bold uppercase text-[#64748B] mb-1"
-                      >
-                        Surface Shape
-                      </label>
-                      <select
-                        id="sim-shape"
-                        value={surfaceShape}
-                        onChange={(e) => setSurfaceShape(e.target.value as SurfaceShape)}
-                        className="w-full h-9 px-2.5 rounded border border-[#E2E8F0] bg-white text-xs text-[#172B4D]"
-                      >
-                        <option value="elliptical">Elliptical</option>
-                        <option value="circular">Circular</option>
-                        <option value="irregular">Irregular</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="sim-profile"
-                        className="block text-[10px] font-bold uppercase text-[#64748B] mb-1"
-                      >
-                        Pothole Profile
-                      </label>
-                      <select
-                        id="sim-profile"
-                        value={profileType}
-                        onChange={(e) => setProfileType(e.target.value as ProfileType)}
-                        className="w-full h-9 px-2.5 rounded border border-[#E2E8F0] bg-white text-xs text-[#172B4D]"
-                      >
-                        <option value="parabolic">Parabolic Bowl</option>
-                        <option value="conical">Conical</option>
-                        <option value="flat_bottom">Flat-Bottom Frustum</option>
-                        <option value="irregular_bowl">Irregular Multi-Lobe</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  {/* Simulated Metrics Summary */}
-                  {simResult && (
-                    <div className="mt-1 p-3 bg-white border border-amber-200 rounded-lg flex flex-col gap-1.5">
-                      <span className="font-mono text-[10px] font-bold text-[#92400E] uppercase">
-                        {simResult.status_label}
-                      </span>
-                      <div className="grid grid-cols-3 gap-2 pt-1 font-mono">
-                        <div>
-                          <span className="text-[10px] text-[#64748B] block">Volume (cm³)</span>
-                          <strong className="text-sm text-[#172B4D]">
-                            {simResult.metrics.volume_cm3.toLocaleString()}
-                          </strong>
-                        </div>
-                        <div>
-                          <span className="text-[10px] text-[#64748B] block">Litres (L)</span>
-                          <strong className="text-sm text-[#2563EB]">
-                            {simResult.metrics.volume_liters.toFixed(2)} L
-                          </strong>
-                        </div>
-                        <div>
-                          <span className="text-[10px] text-[#64748B] block">Volume (m³)</span>
-                          <strong className="text-sm text-[#172B4D]">
-                            {simResult.metrics.volume_m3.toFixed(4)}
-                          </strong>
-                        </div>
-                      </div>
-                      <div className="flex justify-between pt-1.5 border-t border-[#F1F5F9] font-mono text-[10px] text-[#64748B]">
-                        <span>Area: {simResult.metrics.surface_area_cm2.toFixed(0)} cm²</span>
-                        <span>Mean Depth: {simResult.metrics.mean_depth_cm.toFixed(2)} cm</span>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* 3D Canvas */}
-                <div className="lg:col-span-8 flex flex-col gap-4">
-                  {simResult ? (
-                    <PotholeThreeScene
-                      xCoordsCm={simResult.mesh.x_coords_cm}
-                      yCoordsCm={simResult.mesh.y_coords_cm}
-                      depthGridCm={simResult.mesh.depth_grid_cm}
-                      maxDepthCm={maxDepthCm}
-                    />
-                  ) : (
-                    <div className="h-[360px] border border-[#E2E8F0] rounded-lg bg-[#F8FAFC] flex items-center justify-center text-xs text-[#64748B]">
-                      Generating 3D cavity mesh...
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Top-Down Heatmap & Side Cross-Section */}
-              {simResult && (
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-2 border-t border-[#F1F5F9]">
-                  <DepthHeatmapCanvas
-                    depthGridCm={simResult.mesh.depth_grid_cm}
-                    maxDepthCm={maxDepthCm}
-                    lengthCm={simResult.inputs.effective_length_cm}
-                    widthCm={simResult.inputs.effective_width_cm}
-                  />
-                  <CrossSectionChart
-                    pointsX={simResult.cross_sections.longitudinal_x}
-                    pointsY={simResult.cross_sections.transverse_y}
-                    maxDepthCm={maxDepthCm}
-                    lengthCm={lengthCm}
-                    widthCm={widthCm}
-                  />
-                </div>
-              )}
-            </section>
-
-            {/* Row 3: Mode B (Experimental Monocular Depth) + Maintenance Intelligence */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <section className="bg-white border border-[#E2E8F0] rounded-lg p-5 flex flex-col gap-4">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-3">
-                  <div className="flex items-center gap-2">
-                    <Cpu className="w-4 h-4 text-[#0891B2]" aria-hidden="true" />
-                    <h2 className="text-base font-bold text-[#172B4D] m-0">
-                      Mode B: Experimental Monocular Depth
-                    </h2>
-                  </div>
-                  <span className="px-2 py-0.5 rounded bg-slate-100 border border-[#CBD5E1] font-mono text-[10px] font-bold text-[#434655]">
-                    RELATIVE ONLY • NO METRIC SCALE
-                  </span>
-                </div>
-
-                <p className="text-xs text-[#64748B] m-0 leading-relaxed">
-                  Evaluates optional pretrained monocular depth models (Depth Anything V2 / MiDaS)
-                  separately from production YOLOv8s. Without camera intrinsics or metric scale
-                  calibration, physical centimetres and volumes are intentionally withheld.
+            <div className="lg:col-span-5 border-t lg:border-t-0 lg:border-l border-[#E2E8F0] pt-3 lg:pt-0 lg:pl-4">
+              <h3 className="text-xs font-semibold text-[#172B4D] mb-2">
+                Saved Calibration Profiles ({calibrations.length})
+              </h3>
+              {calibrations.length === 0 ? (
+                <p className="text-xs text-[#64748B]">
+                  No camera calibrations saved yet. Uncalibrated mode reports relative depth only.
                 </p>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <select
-                    aria-label="Monocular depth model"
-                    value={depthModel}
-                    onChange={(e) =>
-                      setDepthModel(e.target.value as 'depth_anything_v2_small' | 'midas_small')
-                    }
-                    className="h-9 px-3 rounded border border-[#E2E8F0] bg-[#F8FAFC] text-xs text-[#172B4D]"
-                  >
-                    <option value="depth_anything_v2_small">Depth Anything V2 Small</option>
-                    <option value="midas_small">MiDaS v2.1 Small</option>
-                  </select>
-
-                  <button
-                    type="button"
-                    onClick={handleRunExperimentalDepth}
-                    disabled={runningDepth}
-                    className="h-9 px-3.5 rounded bg-[#0891B2] hover:bg-[#0E7490] text-white text-xs font-semibold disabled:opacity-50"
-                  >
-                    {runningDepth ? 'Running Assessment...' : 'Run Experimental Assessment'}
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
-                  {detail.capabilities.models.map((m) => (
+              ) : (
+                <div className="flex flex-col gap-2 max-h-48 overflow-y-auto">
+                  {calibrations.map((c) => (
                     <div
-                      key={m.id}
-                      className="p-2.5 rounded border border-[#E2E8F0] bg-[#F8FAFC] flex flex-col gap-1"
+                      key={c.calibration_id}
+                      className={cx(
+                        'p-2 rounded border text-xs flex items-start justify-between gap-2',
+                        activeCalibrationId === c.calibration_id
+                          ? 'bg-blue-50 border-[#2563EB]'
+                          : 'bg-[#F8FAFC] border-[#E2E8F0]'
+                      )}
                     >
-                      <span className="font-bold text-[#172B4D]">{m.name}</span>
-                      <span className="text-[#64748B]">Backend: {m.backend}</span>
-                      <span className={m.ready_offline ? 'text-[#16A34A]' : 'text-[#92400E]'}>
-                        {m.ready_offline ? 'Cached & ready offline' : 'Weights / pkg not cached offline'}
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setActiveCalibrationId(c.calibration_id)}
+                        className="text-left flex-1"
+                      >
+                        <div className="font-semibold text-[#172B4D]">{c.name}</div>
+                        <div className="font-mono text-[10px] text-[#64748B]">
+                          {c.method} • {c.cm_per_px ? `${c.cm_per_px} cm/px` : 'intrinsics only'}
+                          {c.uncertainty_pct ? ` • ±${c.uncertainty_pct}%` : ''}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCalibration(c.calibration_id)}
+                        className="text-[#64748B] hover:text-red-600 p-1"
+                        title="Delete calibration"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   ))}
                 </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
-                {latestDepthResult && (
-                  <div className="p-3.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] flex flex-col gap-2 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono font-bold text-[#172B4D]">
-                        {latestDepthResult.status_label}
-                      </span>
-                      <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-white border border-[#E2E8F0]">
-                        {latestDepthResult.status}
-                      </span>
-                    </div>
-                    {latestDepthResult.depth_map_url && (
-                      <img
-                        src={latestDepthResult.depth_map_url}
-                        alt="Relative monocular depth map"
-                        className="w-full max-h-52 object-contain rounded border border-[#E2E8F0] bg-slate-950"
-                      />
+      {/* Main 2-Column Engineering Workspace */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        {/* LEFT COLUMN: Imagery + Geometry + Calibration Status */}
+        <div className="xl:col-span-5 flex flex-col gap-4">
+          {/* RGB / Segmentation / Side-by-Side Depth Viewer */}
+          <div className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span
+                  className="w-2.5 h-2.5 rounded-full"
+                  style={{ backgroundColor: classColor(activeClassName).hex }}
+                />
+                <span className="text-xs font-bold text-[#172B4D]">
+                  {uploadResult
+                    ? `Uploaded Image (${uploadResult.yolo.detection_count} YOLO detections)`
+                    : detail?.detection.detection_id || 'Detection Imagery'}
+                </span>
+              </div>
+
+              <div className="flex items-center bg-[#F1F5F9] p-0.5 rounded border border-[#E2E8F0] text-[10px]">
+                {(
+                  [
+                    ['sbs', 'RGB + Depth'],
+                    ['seg', 'Mask'],
+                    ['annotated', 'YOLO Box'],
+                    ['original', 'RGB'],
+                  ] as const
+                ).map(([tab, label]) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setImageTab(tab)}
+                    className={cx(
+                      'px-2 py-0.5 rounded',
+                      imageTab === tab
+                        ? 'bg-white text-[#2563EB] font-semibold shadow-sm'
+                        : 'text-[#64748B]'
                     )}
-                    {latestDepthResult.rel_depth_mean != null && (
-                      <div className="font-mono text-[11px] text-[#434655] flex justify-between">
-                        <span>Rel Depth Mean: {latestDepthResult.rel_depth_mean}</span>
-                        <span>BBox Contrast: {latestDepthResult.bbox_rel_depression ?? '—'}</span>
-                      </div>
-                    )}
-                    <p className="text-[11px] text-[#92400E] m-0 leading-relaxed">
-                      {latestDepthResult.limitations}
-                    </p>
-                  </div>
-                )}
-              </section>
-
-              {/* Maintenance Intelligence */}
-              <section className="bg-white border border-[#E2E8F0] rounded-lg p-5 flex flex-col gap-4">
-                <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-3">
-                  <div className="flex items-center gap-2">
-                    <Wrench className="w-4 h-4 text-[#2563EB]" aria-hidden="true" />
-                    <h2 className="text-base font-bold text-[#172B4D] m-0">
-                      Rule-Based Maintenance Intelligence
-                    </h2>
-                  </div>
-                  {maintenance && (
-                    <span
-                      className={cx(
-                        'px-2.5 py-0.5 rounded border font-mono text-[10px] font-bold uppercase',
-                        maintenance.priority === 'high'
-                          ? 'bg-red-50 border-red-200 text-[#DC2626]'
-                          : maintenance.priority === 'moderate'
-                          ? 'bg-orange-50 border-orange-200 text-[#9A3412]'
-                          : 'bg-blue-50 border-blue-200 text-[#2563EB]'
-                      )}
-                    >
-                      Priority: {maintenance.priority}
-                    </span>
-                  )}
-                </div>
-
-                {maintenance && (
-                  <>
-                    <div>
-                      <h3 className="text-sm font-bold text-[#172B4D] m-0">
-                        {maintenance.action_title}
-                      </h3>
-                      <p className="text-xs text-[#434655] m-0 mt-1 leading-relaxed">
-                        {maintenance.rationale}
-                      </p>
-                    </div>
-
-                    <div className="flex flex-col gap-1.5">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">
-                        Recommended Engineering Steps
-                      </span>
-                      <ul className="m-0 pl-4 text-xs text-[#172B4D] flex flex-col gap-1">
-                        {maintenance.recommended_steps.map((step, i) => (
-                          <li key={i}>{step}</li>
-                        ))}
-                      </ul>
-                    </div>
-
-                    <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded p-3 flex flex-col gap-1">
-                      <span className="text-[10px] font-bold uppercase text-[#64748B]">
-                        Rule Evidence Triggers
-                      </span>
-                      {maintenance.triggers.map((t, i) => (
-                        <span key={i} className="font-mono text-[11px] text-[#434655]">
-                          • {t}
-                        </span>
-                      ))}
-                    </div>
-
-                    {maintenance.simulated_material_note && (
-                      <div className="p-3 bg-[#FFFBEB] border border-[#FDE68A] rounded text-[11px] text-[#92400E] leading-relaxed">
-                        {maintenance.simulated_material_note}
-                      </div>
-                    )}
-
-                    <p className="text-[10px] text-[#64748B] m-0 mt-auto">
-                      {maintenance.disclaimer}
-                    </p>
-                  </>
-                )}
-              </section>
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            {/* Saved Simulations History */}
-            {detail.simulations.length > 0 && (
-              <section className="bg-white border border-[#E2E8F0] rounded-lg p-5 flex flex-col gap-3">
-                <div className="flex items-center gap-2">
-                  <Layers className="w-4 h-4 text-[#2563EB]" aria-hidden="true" />
-                  <h3 className="text-sm font-bold text-[#172B4D] m-0">
-                    Saved Simulation Records for {det.detection_id}
-                  </h3>
+            <div className="p-3 bg-slate-950">
+              {loadingDetail || uploadLoading || reconLoading ? (
+                <div className="h-56 flex items-center justify-center text-xs text-slate-300 font-mono">
+                  {uploadLoading
+                    ? 'Running YOLOv8s + GrabCut + Depth Anything V2...'
+                    : reconLoading
+                      ? 'Reconstructing 3D pothole surface...'
+                      : 'Loading detection imagery...'}
                 </div>
-                <div className="overflow-x-auto rounded border border-[#E2E8F0]">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[10px] font-semibold uppercase text-[#64748B]">
-                        <th className="py-2 px-3">Simulation ID</th>
-                        <th className="py-2 px-3">Dimensions (L×W×D cm)</th>
-                        <th className="py-2 px-3">Shape / Profile</th>
-                        <th className="py-2 px-3">Volume</th>
-                        <th className="py-2 px-3">Provenance Label</th>
-                        <th className="py-2 px-3">Created</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#F1F5F9] font-mono text-[11px]">
-                      {detail.simulations.map((s) => (
-                        <tr key={s.simulation_id}>
-                          <td className="py-2 px-3 font-bold text-[#172B4D]">{s.simulation_id}</td>
-                          <td className="py-2 px-3">
-                            {s.length_cm} × {s.width_cm} × {s.max_depth_cm} cm
-                          </td>
-                          <td className="py-2 px-3 font-sans">
-                            {s.surface_shape} / {s.profile_type}
-                          </td>
-                          <td className="py-2 px-3 font-bold text-[#2563EB]">
-                            {s.volume_liters.toFixed(2)} L ({s.volume_cm3.toFixed(0)} cm³)
-                          </td>
-                          <td className="py-2 px-3 text-[#92400E]">{s.status_label}</td>
-                          <td className="py-2 px-3 text-[#64748B]">
-                            {formatUtcToIst(s.created_at)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+              ) : displayedImageUrl ? (
+                <img
+                  src={displayedImageUrl}
+                  alt="Road inspection pothole analysis"
+                  className="w-full h-56 object-contain rounded"
+                />
+              ) : (
+                <div className="h-56 flex items-center justify-center text-xs text-slate-400">
+                  Run 3D Reconstruction or upload a road image to view depth & segmentation overlays.
                 </div>
-              </section>
-            )}
-          </>
-        ) : (
-          <div className="bg-white border border-[#E2E8F0] rounded-lg p-6 text-xs text-[#64748B] flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-[#D97706]" aria-hidden="true" />
-            <span>
-              No pothole detections found. Upload an image/video in Road Inspection or toggle
-              &ldquo;Show all classes&rdquo; to inspect other defects.
-            </span>
+              )}
+            </div>
+
+            <div className="px-4 py-3 grid grid-cols-2 gap-2 text-xs border-t border-[#E2E8F0] bg-[#F8FAFC]">
+              <div>
+                <span className="text-[#64748B]">Defect Class:</span>{' '}
+                <span className="font-semibold text-[#172B4D]">
+                  {formatClassLabel(activeClassName)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#64748B]">YOLO Confidence:</span>{' '}
+                <span className="font-mono font-semibold text-[#172B4D]">
+                  {activeConfidence !== null ? `${(activeConfidence * 100).toFixed(1)}%` : 'N/A'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#64748B]">Bounding Box:</span>{' '}
+                <span className="font-mono text-[#172B4D]">
+                  {activeBbox
+                    ? `${Math.round(activeBbox.x_max - activeBbox.x_min)} × ${Math.round(
+                        activeBbox.y_max - activeBbox.y_min
+                      )} px`
+                    : 'N/A'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#64748B]">Timestamp:</span>{' '}
+                <span className="font-mono text-[#172B4D]">
+                  {detail?.detection.captured_at
+                    ? formatUtcToIst(detail.detection.captured_at)
+                    : 'Uploaded frame'}
+                </span>
+              </div>
+            </div>
           </div>
-        )}
+
+          {/* Geometry Statistics & Physical vs Experimental Gating */}
+          <div className="bg-white border border-[#E2E8F0] rounded-lg p-4 flex flex-col gap-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Sliders className="w-4 h-4 text-[#2563EB]" />
+                <h2 className="text-xs font-bold uppercase tracking-wider text-[#172B4D]">
+                  Extracted Pothole Geometry
+                </h2>
+              </div>
+              <span
+                className={cx(
+                  'font-mono text-[10px] px-2 py-0.5 rounded border font-semibold',
+                  activeRecon?.metric_calibrated
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-amber-50 border-amber-200 text-[#92400E]'
+                )}
+              >
+                {activeRecon?.metric_calibrated
+                  ? 'CALIBRATED METRIC'
+                  : 'EXPERIMENTAL RELATIVE'}
+              </span>
+            </div>
+
+            {activeRecon ? (
+              <>
+                <div className="grid grid-cols-2 gap-2.5 text-xs">
+                  <div className="p-2.5 rounded bg-[#F8FAFC] border border-[#E2E8F0]">
+                    <div className="text-[11px] text-[#64748B]">Segmented Area</div>
+                    <div className="font-mono font-bold text-[#172B4D] mt-0.5">
+                      {activeRecon.geometry.surface_area_px.toLocaleString()} px²
+                    </div>
+                    <div className="font-mono text-[10px] text-[#64748B]">
+                      {activeRecon.geometry.surface_area_cm2 !== null
+                        ? `${activeRecon.geometry.surface_area_cm2.toFixed(1)} cm²`
+                        : 'cm² unavailable (uncalibrated)'}
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded bg-[#F8FAFC] border border-[#E2E8F0]">
+                    <div className="text-[11px] text-[#64748B]">Max Cavity Depth</div>
+                    <div className="font-mono font-bold text-[#DC2626] mt-0.5">
+                      {activeRecon.geometry.max_rel_depth.toFixed(4)} rel
+                    </div>
+                    <div className="font-mono text-[10px] text-[#64748B]">
+                      {activeRecon.geometry.max_depth_cm !== null
+                        ? `${activeRecon.geometry.max_depth_cm.toFixed(2)} cm`
+                        : 'cm unavailable (no metric depth scale)'}
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded bg-[#F8FAFC] border border-[#E2E8F0]">
+                    <div className="text-[11px] text-[#64748B]">Surface Irregularity (RMS)</div>
+                    <div className="font-mono font-bold text-[#172B4D] mt-0.5">
+                      {activeRecon.geometry.surface_irregularity.toFixed(4)}
+                    </div>
+                    <div className="font-mono text-[10px] text-[#64748B]">
+                      Plane fit RMS: {activeRecon.geometry.road_plane_fit_rms.toFixed(4)}
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded bg-[#F8FAFC] border border-[#E2E8F0]">
+                    <div className="text-[11px] text-[#64748B]">Estimated Volume</div>
+                    <div className="font-mono font-bold text-[#172B4D] mt-0.5">
+                      {activeRecon.geometry.volume_liters !== null
+                        ? `${activeRecon.geometry.volume_liters.toFixed(2)} L`
+                        : 'Unavailable'}
+                    </div>
+                    <div className="font-mono text-[10px] text-[#64748B]">
+                      {activeRecon.geometry.volume_cm3 !== null
+                        ? `${activeRecon.geometry.volume_cm3.toFixed(1)} cm³`
+                        : 'Requires validated metric calibration'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="p-2.5 rounded bg-amber-50/70 border border-amber-200 text-[11px] text-[#92400E]">
+                  <span className="font-semibold">Calibration & Uncertainty:</span>{' '}
+                  {activeRecon.uncertainty.note} Segmentation quality:{' '}
+                  <span className="font-mono font-semibold">
+                    {(activeRecon.segmentation.segmentation_quality * 100).toFixed(1)}%
+                  </span>{' '}
+                  • Measurement confidence:{' '}
+                  <span className="font-mono font-semibold">
+                    {(activeRecon.measurement_confidence * 100).toFixed(1)}%
+                  </span>
+                  .
+                </div>
+              </>
+            ) : (
+              <div className="p-4 rounded bg-[#F8FAFC] border border-dashed border-[#CBD5E1] text-xs text-[#64748B] text-center">
+                Click <span className="font-semibold text-[#172B4D]">Run 3D Reconstruction</span>{' '}
+                or <span className="font-semibold text-[#172B4D]">Upload Road Image</span> to
+                extract real segmentation mask, Depth Anything V2 surface, and cavity geometry.
+              </div>
+            )}
+          </div>
+
+          {/* Geometry-Based Severity Assessment */}
+          <div className="bg-white border border-[#E2E8F0] rounded-lg p-4 flex flex-col gap-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-[#2563EB]" />
+                <h2 className="text-xs font-bold uppercase tracking-wider text-[#172B4D]">
+                  Geometry-Based Severity Assessment
+                </h2>
+              </div>
+              {activeSeverity && (
+                <span
+                  className={cx(
+                    'text-[10px] font-mono uppercase px-2 py-0.5 rounded border font-bold',
+                    severityBadgeClass(activeSeverity.severity_level)
+                  )}
+                >
+                  {activeSeverity.severity_level}
+                  {activeSeverity.severity_index !== null
+                    ? ` (${activeSeverity.severity_index}/100)`
+                    : ''}
+                </span>
+              )}
+            </div>
+
+            {activeSeverity ? (
+              <div className="flex flex-col gap-2 text-xs">
+                <div className="text-[#172B4D] font-medium">{activeSeverity.recommended_action}</div>
+                <div className="text-[11px] text-[#64748B]">{activeSeverity.rationale}</div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                  <div className="p-2 rounded bg-[#F8FAFC] border border-[#E2E8F0]">
+                    <div className="text-[10px] font-semibold uppercase text-emerald-700 flex items-center gap-1 mb-1">
+                      <CheckCircle2 className="w-3 h-3" />
+                      Available Signals
+                    </div>
+                    <div className="flex flex-col gap-0.5 font-mono text-[10px] text-[#172B4D]">
+                      {Object.entries(activeSeverity.available_signals).map(([k, v]) => (
+                        <div key={k} className="flex justify-between">
+                          <span className="text-[#64748B]">{k}:</span>
+                          <span>{v}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="p-2 rounded bg-[#F8FAFC] border border-[#E2E8F0]">
+                    <div className="text-[10px] font-semibold uppercase text-amber-700 flex items-center gap-1 mb-1">
+                      <AlertTriangle className="w-3 h-3" />
+                      Missing Signals (Not Zero)
+                    </div>
+                    {activeSeverity.missing_signals.length === 0 ? (
+                      <div className="text-[10px] text-emerald-700 font-mono">None missing</div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1">
+                        {activeSeverity.missing_signals.map((sig) => (
+                          <span
+                            key={sig}
+                            className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[#92400E] font-mono text-[10px]"
+                          >
+                            {sig}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-[#64748B]">
+                Severity assessment is computed after 3D reconstruction extracts area, depth residual,
+                and surface irregularity (keeping missing measurements distinct from zero).
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* RIGHT COLUMN: 3D Surface Mesh + Cross-Section + Heatmap + Segment Context */}
+        <div className="xl:col-span-7 flex flex-col gap-4">
+          {activeRecon ? (
+            <PotholeThreeScene
+              xCoords={activeRecon.mesh.x_coords}
+              yCoords={activeRecon.mesh.y_coords}
+              zGrid={activeRecon.mesh.z_grid}
+              maskGrid={activeRecon.mesh.mask_grid}
+              pointCloud={activeRecon.mesh.point_cloud}
+              maxDepth={maxGridDepth}
+              xyUnit={activeRecon.geometry.xy_unit}
+              zUnit={activeRecon.geometry.z_unit}
+              isExperimental={activeRecon.is_experimental}
+            />
+          ) : (
+            <div className="h-[400px] border border-[#E2E8F0] rounded-lg bg-slate-950 flex flex-col items-center justify-center gap-3 p-6 text-center">
+              <Box className="w-10 h-10 text-slate-500" />
+              <div className="text-sm font-semibold text-slate-200">
+                Interactive 3D Surface Reconstruction Ready
+              </div>
+              <p className="text-xs text-slate-400 max-w-md">
+                Select a detection or upload a road image to generate the GrabCut pothole mask,
+                Depth Anything V2 surface mesh, and 3D cavity point cloud.
+              </p>
+              <button
+                type="button"
+                onClick={handleRunReconstruction}
+                disabled={reconLoading || !selectedDetectionId}
+                className="px-4 py-2 rounded bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold"
+              >
+                {reconLoading ? 'Reconstructing...' : 'Reconstruct Selected Detection'}
+              </button>
+            </div>
+          )}
+
+          {/* Heatmap & Side Cross-Section */}
+          {activeRecon && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-white border border-[#E2E8F0] rounded-lg p-4">
+              <DepthHeatmapCanvas
+                zGrid={activeRecon.mesh.z_grid}
+                maxDepth={maxGridDepth}
+                spanX={spanX}
+                spanY={spanY}
+                xyUnit={activeRecon.geometry.xy_unit}
+                zUnit={activeRecon.geometry.z_unit}
+              />
+              <CrossSectionChart
+                pointsX={activeRecon.cross_sections.longitudinal_x}
+                pointsY={activeRecon.cross_sections.transverse_y}
+                maxDepth={maxGridDepth}
+                xyUnit={activeRecon.geometry.xy_unit}
+                zUnit={activeRecon.geometry.z_unit}
+              />
+            </div>
+          )}
+
+          {/* Geospatial Segment & Maintenance Context */}
+          {detail && !uploadResult && (
+            <div className="bg-white border border-[#E2E8F0] rounded-lg p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Wrench className="w-4 h-4 text-[#2563EB]" />
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-[#172B4D]">
+                    Geospatial Maintenance Context
+                  </h2>
+                </div>
+                {detail.segment?.band && (
+                  <span
+                    className={cx(
+                      'text-[10px] font-mono px-2 py-0.5 rounded border font-semibold',
+                      bandStyle(detail.segment.band).badgeClass
+                    )}
+                  >
+                    {detail.segment.band} ({detail.segment.score ?? 'N/A'})
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                <div className="p-2.5 rounded bg-[#F8FAFC] border border-[#E2E8F0]">
+                  <div className="text-[11px] text-[#64748B]">Road Segment</div>
+                  <div className="font-semibold text-[#172B4D] mt-0.5">
+                    {detail.segment?.road_name || detail.segment?.segment_id || 'Unmatched'}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded bg-[#F8FAFC] border border-[#E2E8F0]">
+                  <div className="text-[11px] text-[#64748B]">Nearby Defects</div>
+                  <div className="font-mono font-bold text-[#172B4D] mt-0.5">
+                    {detail.nearby_defects_count}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded bg-[#F8FAFC] border border-[#E2E8F0]">
+                  <div className="text-[11px] text-[#64748B]">Priority</div>
+                  <div className="font-semibold text-[#172B4D] mt-0.5">
+                    {detail.maintenance.priority}
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded bg-[#F8FAFC] border border-[#E2E8F0] text-xs text-[#172B4D]">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-[#0891B2]" />
+                  {detail.maintenance.action_title}
+                </div>
+                {detail.maintenance.recommended_steps?.length > 0 && (
+                  <p className="text-[#64748B] mt-1">{detail.maintenance.recommended_steps[0]}</p>
+                )}
+                <p className="text-[11px] text-[#64748B] mt-1">{detail.maintenance.rationale}</p>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   )

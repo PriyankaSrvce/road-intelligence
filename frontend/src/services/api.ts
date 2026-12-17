@@ -276,3 +276,115 @@ export async function estimatePotholeDepth(
   )
   return data
 }
+
+export async function getCalibrations(): Promise<{ items: import('../types').CameraCalibration[] }> {
+  const { data } = await api.get<{ items: import('../types').CameraCalibration[] }>(
+    '/potholes/calibrations'
+  )
+  return data
+}
+
+export async function calibrateCheckerboard(payload: {
+  name: string
+  cols: number
+  rows: number
+  squareSizeCm: number
+  files: File[]
+}): Promise<import('../types').CameraCalibration> {
+  const formData = new FormData()
+  formData.append('name', payload.name)
+  formData.append('cols', String(payload.cols))
+  formData.append('rows', String(payload.rows))
+  formData.append('square_size_cm', String(payload.squareSizeCm))
+  payload.files.forEach((f) => formData.append('files', f))
+  const { data } = await api.post<import('../types').CameraCalibration>(
+    '/potholes/calibrations/checkerboard',
+    formData,
+    { timeout: 60000 }
+  )
+  return data
+}
+
+export async function calibrateReferenceMarker(payload: {
+  name: string
+  ref_width_cm: number
+  ref_pixel_width: number
+  ref_height_cm?: number | null
+  ref_pixel_height?: number | null
+  depth_scale_cm?: number | null
+  image_width?: number | null
+  image_height?: number | null
+}): Promise<import('../types').CameraCalibration> {
+  const { data } = await api.post<import('../types').CameraCalibration>(
+    '/potholes/calibrations/reference-marker',
+    payload
+  )
+  return data
+}
+
+export async function calibrateManual(payload: {
+  name: string
+  fx: number
+  fy: number
+  cx: number
+  cy: number
+  distortion_coeffs?: number[] | null
+  cm_per_px?: number | null
+  depth_scale_cm?: number | null
+  image_width?: number | null
+  image_height?: number | null
+}): Promise<import('../types').CameraCalibration> {
+  const { data } = await api.post<import('../types').CameraCalibration>(
+    '/potholes/calibrations/manual',
+    payload
+  )
+  return data
+}
+
+export async function deleteCalibration(calibrationId: string): Promise<{ deleted: string }> {
+  const { data } = await api.delete<{ deleted: string }>(
+    `/potholes/calibrations/${encodeURIComponent(calibrationId)}`
+  )
+  return data
+}
+
+export async function reconstructPothole(
+  detectionId: string,
+  payload: {
+    preferred_model?: 'depth_anything_v2_small' | 'midas_small'
+    calibration_id?: string | null
+    mesh_resolution?: number
+  } = {}
+): Promise<import('../types').PotholeReconstructResponse> {
+  const { data } = await api.post<import('../types').PotholeReconstructResponse>(
+    `/potholes/${encodeURIComponent(detectionId)}/reconstruct`,
+    {
+      preferred_model: payload.preferred_model ?? 'depth_anything_v2_small',
+      calibration_id: payload.calibration_id ?? null,
+      mesh_resolution: payload.mesh_resolution ?? 44,
+    },
+    { timeout: 120000 }
+  )
+  return data
+}
+
+export async function uploadAndAnalyzePothole(payload: {
+  image: File
+  preferredModel?: 'depth_anything_v2_small' | 'midas_small'
+  calibrationId?: string | null
+  meshResolution?: number
+}): Promise<import('../types').PotholeUploadAnalyzeResponse> {
+  const formData = new FormData()
+  formData.append('image', payload.image)
+  formData.append('preferred_model', payload.preferredModel ?? 'depth_anything_v2_small')
+  if (payload.calibrationId) {
+    formData.append('calibration_id', payload.calibrationId)
+  }
+  formData.append('mesh_resolution', String(payload.meshResolution ?? 44))
+  const { data } = await api.post<import('../types').PotholeUploadAnalyzeResponse>(
+    '/potholes/upload-analyze',
+    formData,
+    { timeout: 120000 }
+  )
+  return data
+}
