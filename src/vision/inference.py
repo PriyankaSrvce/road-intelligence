@@ -27,7 +27,8 @@ IMG_EXTS = {".jpg", ".jpeg", ".png"}
 
 
 def load_classes():
-    cfg = yaml.safe_load(open(ROOT / "configs" / "classes.yaml"))["classes"]
+    with open(ROOT / "configs" / "classes.yaml", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)["classes"]
     return {int(k): {"code": v["code"], "name": v["name"]} for k, v in cfg.items()}
 
 

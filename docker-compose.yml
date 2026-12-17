@@ -3,35 +3,40 @@ services:
     image: postgis/postgis:16-3.4
     container_name: road_intelligence_db
     environment:
-      POSTGRES_DB: road_intelligence
-      POSTGRES_USER: road_user
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_DB: ${POSTGRES_DB:-roads}
+      POSTGRES_USER: ${POSTGRES_USER:-roads}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_locally}
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./src/db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U road_user -d road_intelligence"]
-      interval: 10s
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-roads} -d ${POSTGRES_DB:-roads}"]
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
+  # Optional containerized API service (requires Dockerfile.api to build)
   api:
+    profiles: ["app"]
     build:
       context: .
       dockerfile: Dockerfile.api
     container_name: road_intelligence_api
     environment:
-      DATABASE_URL: postgresql://road_user:${POSTGRES_PASSWORD:-changeme}@db:5432/road_intelligence
+      DATABASE_URL: postgresql://${POSTGRES_USER:-roads}:${POSTGRES_PASSWORD:-change_me_locally}@db:5432/${POSTGRES_DB:-roads}
+      UROAD_DB_PATH: data/roads_real.db
     ports:
       - "8000:8000"
     depends_on:
       db:
         condition: service_healthy
-    # Uncomment once src/api/main.py is merged by the API teammate:
-    # command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
 
+  # Optional Streamlit evaluation dashboard (requires Dockerfile.dashboard to build)
   dashboard:
+    profiles: ["dashboard"]
     build:
       context: .
       dockerfile: Dockerfile.dashboard

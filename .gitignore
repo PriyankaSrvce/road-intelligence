@@ -242,5 +242,46 @@ kaggle_code/
 models/pretrained/
 *.db
 
-# Fine-tuned model checkpoints
-models/*.pt
+# UrbanRoadAI — project-specific
+data/sample_dataset/
+data/sample_dataset_yolo/
+data/roads_demo.db
+sample_dataset.zip
+data/raw_videos/
+data/sample_frames/
+
+data/extracted_frames/
+*.pt
+*.mp4
+.DS_Store
+
+data/videos/
+*.mp4
+*.MP4
+*.mov
+.DS_Store
+
+data/extracted_frames/
+
+# SQLite runtime files
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# OS files
+.DS_Store
+
+# Frontend build & dependencies
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Uploaded inspection media & generated depth maps
+data/inspections/
+data/pothole_depth/
